@@ -15,7 +15,9 @@ const SIMULATIONS: { label: string; payload: Record<string, unknown> }[] = [
 export default function WebhooksPage() {
   const [events, setEvents] = useState<WebhookEvent[]>([]);
   const [cards, setCards] = useState<VirtualCard[]>([]);
+  const [adapterMode, setAdapterMode] = useState("mock");
   const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
 
   const load = useCallback(async () => {
     const [wRes, cRes] = await Promise.all([fetch("/api/webhooks"), fetch("/api/cards")]);
@@ -23,17 +25,41 @@ export default function WebhooksPage() {
     const cData = await cRes.json();
     setEvents(wData.webhooks || []);
     setCards(cData.cards || []);
+    setAdapterMode(cData.adapterMode || "mock");
   }, []);
 
   useEffect(() => { load(); }, [load]);
 
   async function simulate(payload: Record<string, unknown>) {
-    await fetch("/api/webhooks/vibed-cards-sandbox", {
+    setError("");
+    await fetch("/api/webhooks/demo-simulate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, demoSimulate: true }),
     });
-    setMessage(`Simulated ${String(payload.type)} — card balance/status and audit log updated. Check Virtual Cards and Audit Log.`);
+    setMessage(`Simulated ${String(payload.type)} (demo path, unsigned) — card balance/status and audit log updated. Check Virtual Cards and Audit Log.`);
+    load();
+  }
+
+  const sandboxCard = cards.find((c) => c.providerCardId.startsWith("pp_test_"));
+
+  async function simulateSandboxPurchase(outcome: "approved" | "declined") {
+    if (!sandboxCard) return;
+    setError("");
+    const res = await fetch(`/api/cards/${sandboxCard.id}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "simulate-purchase",
+        amountUsd: outcome === "approved" ? 39 : 80,
+        merchant: outcome === "approved" ? "ProjectTool SaaS" : "Crypto Exchange",
+        outcome,
+        category: outcome === "approved" ? "Software & SaaS" : "Cash-like / Crypto",
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) { setError(data.error || "Sandbox simulation failed."); return; }
+    setMessage(data.message || "Sandbox purchase simulated; watch for the signed card.transaction webhook below.");
     load();
   }
 
@@ -42,8 +68,10 @@ export default function WebhooksPage() {
       <div>
         <h1 className="text-2xl font-bold">Webhook Inbox</h1>
         <p className="mt-1 max-w-2xl text-sm text-slate-400">
-          Cards API events land at <code>POST /api/webhooks/[source]</code>. Top-ups, transactions and declines update
-          virtual card balances and the audit log. Sandbox signature verification plugs in here once keys arrive.
+          Real Vibed deliveries land at <code>POST /api/webhooks/vibed</code> and are HMAC-verified
+          (X-Vibed-Signature) when the webhook secret is configured; invalid signatures are rejected.
+          Adapter mode: <span className="font-semibold text-accent">{adapterMode}</span>. Top-ups, transactions
+          and declines update virtual card balances and the audit log.
         </p>
       </div>
 
@@ -61,17 +89,33 @@ export default function WebhooksPage() {
         </div>
       </Card>
 
+      <Card>
+        <h2 className="mb-1 font-semibold">Simulate a sandbox purchase (real Vibed sandbox)</h2>
+        <p className="mb-3 text-sm text-slate-400">
+          {adapterMode === "sandbox"
+            ? sandboxCard
+              ? `Calls POST /sandbox/cards/{id}/transactions on test card •••• ${sandboxCard.last4}; the signed card.transaction webhook then updates balance and audit.`
+              : "Issue a virtual card to an approved applicant first — that creates the pp_test_ sandbox card this simulation needs."
+            : "Available once a vbd_test_ sandbox key is configured. In mock mode use the demo simulations above."}
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="ghost" onClick={() => simulateSandboxPurchase("approved")} disabled={!sandboxCard}>Sandbox SaaS purchase $39</Button>
+          <Button variant="ghost" onClick={() => simulateSandboxPurchase("declined")} disabled={!sandboxCard}>Sandbox declined purchase $80</Button>
+        </div>
+      </Card>
+
+      {error && <p className="rounded-md border border-red-500/50 bg-red-500/10 px-4 py-2 text-sm text-red-300">{error}</p>}
       {message && <p className="rounded-md border border-emerald-500/50 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-300">{message}</p>}
 
       {events.length === 0 ? (
-        <EmptyState title="No webhook events yet" body="Use a simulate button above, or POST to /api/webhooks/vibed-cards-sandbox." />
+        <EmptyState title="No webhook events yet" body="Use a simulate button above; real Vibed deliveries POST to /api/webhooks/vibed." />
       ) : (
         <div className="space-y-3">
           {events.map((event) => (
             <Card key={event.id}>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="font-medium"><span className="text-accent">{event.type}</span> <span className="text-slate-400">from {event.source}</span></p>
-                <p className="text-xs text-slate-500">{event.id} · {new Date(event.at).toLocaleString()}</p>
+                <p className="text-xs text-slate-500">{event.id} · {event.verified ? "signature verified" : "unverified demo"} · {new Date(event.at).toLocaleString()}</p>
               </div>
               <pre className="mt-3 overflow-x-auto rounded-md bg-ink p-3 text-xs text-slate-300">{JSON.stringify(event.payload, null, 2)}</pre>
             </Card>

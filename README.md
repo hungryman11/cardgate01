@@ -62,10 +62,13 @@ npm run start
    `card.transaction.declined`) and watch balances, declines and the audit
    log update. Transactions outside allowed categories, over limit, over
    balance or on a frozen virtual card are declined with a recorded reason.
-6. **AI Assistant** (`/dashboard/assistant`) — explain a screening flag,
+6. **Webhook Inbox (sandbox)** — real Vibed deliveries POST to
+   `/api/webhooks/vibed`, are HMAC-verified, deduplicated by provider
+   event id, and sanitised (codes/PAN/CVV never stored).
+7. **AI Assistant** (`/dashboard/assistant`) — explain a screening flag,
    draft a review note, explain declines. Suggested actions need human
    approval and are audit-logged either way.
-7. **Audit Log** (`/dashboard/audit`) — every decision, block, issuance,
+8. **Audit Log** (`/dashboard/audit`) — every decision, block, issuance,
    top-up, transaction, decline, controls change and webhook.
 
 One-click **Reset demo data** (sidebar) restores the fictional seed dataset:
@@ -89,16 +92,45 @@ One-click **Reset demo data** (sidebar) restores the fictional seed dataset:
    attempt, approval, issuance, top-up, transaction and decline are all there
    with actor and evidence. Close on: "Compliance before issuance."
 
+**Sandbox variant (test key configured):** step 3 issues a real Vibed
+sandbox virtual card (`pp_test_…`, type `online`, fake balance). Top up
+at least $5 — it answers "processing" and credits when the signed
+`topup.completed` webhook lands. On **Webhook Inbox**, use *Sandbox SaaS
+purchase $39* to fire `POST /sandbox/cards/{id}/transactions`; the signed
+`card.transaction` webhook updates balance and audit. Dashboard shows
+adapter mode `sandbox` throughout. No real card, funds or token exist.
+
 ## Cards API adapter
 
-`src/lib/adapters/vibed-cards.ts` — interface: `createCardholder`,
-`issueVirtualCard`, `topUp`, `freezeCard`, `getCard`.
+`src/lib/adapters/vibed-cards.ts` — verified against the official docs
+(https://vibed.cards/developers/docs and https://vibed.cards/llms.txt,
+checked 2026-12-27). Interface: `createCardholder` (client_ref only —
+Vibed has no cardholder endpoint), `issueVirtualCard`, `topUp`,
+`freezeCard`, `getCard`, `simulateSandboxTransaction`,
+`verifyWebhookSignature`.
 
-- **Mock mode (default):** deterministic fictional responses, no network.
-- **Sandbox mode:** set both env vars below. Endpoint paths/auth in the
-  adapter are placeholders marked `TODO(verify with Vibed docs)` — confirm
-  them from the official developer docs with the sandbox keys before the
-  first real call. Sandbox keys only, never live keys.
+- **Mock mode (default, no key):** deterministic fictional responses,
+  no network. Demo simulate buttons keep working unsigned.
+- **Sandbox mode:** set `VIBED_API_KEY` to a `vbd_test_…` test key
+  (created at https://vibed.cards/developers → API keys → Create test
+  key; fake $1,000 balance, `livemode:false`). `VIBED_API_BASE_URL`
+  defaults to the documented `https://vibed.cards/api/v1`. Calls use
+  Bearer auth + `Idempotency-Key` on every POST, `client_ref` =
+  applicant id, and `type:"online"` cards so no phone numbers are
+  invented. Top-ups answer "processing" and credit on the signed
+  `topup.completed` webhook. The adapter never calls `?reveal=true`.
+- **Live keys are refused:** a `vbd_live_…` key (or any unrecognised
+  format) falls back to mock mode with a dashboard warning. Isaac has
+  not authorised live cards or funds.
+- **Webhooks:** set the dashboard webhook URL to
+  `https://<deployment>/api/webhooks/vibed` and put the secret shown
+  once into `VIBED_WEBHOOK_SECRET`. Deliveries are verified
+  (hex HMAC-SHA256 of the raw body, `X-Vibed-Signature`), deduplicated
+  by provider event id, and sanitised before storage — verification
+  codes, card numbers and CVV are never stored or logged. Handled:
+  `card.issued`, `card.failed`, `card.transaction`, `card.otp`
+  (redacted), `topup.completed/failed`, `payment.*`, `balance.low`,
+  `test.ping`.
 
 ## Environment variables
 
@@ -106,8 +138,9 @@ See `.env.example`. The demo runs with **none** of these set.
 
 | Variable | Purpose |
 |---|---|
-| `VIBED_API_KEY` | Vibed Cards API sandbox key (when accepted teams receive keys) |
-| `VIBED_API_BASE_URL` | Vibed Cards API sandbox base URL (verify in docs) |
+| `VIBED_API_KEY` | Vibed **test** key (`vbd_test_…`) only; live keys refused |
+| `VIBED_API_BASE_URL` | Defaults to `https://vibed.cards/api/v1` |
+| `VIBED_WEBHOOK_SECRET` | Webhook signing secret from the Vibed dashboard |
 | `AI_PROVIDER` / `AI_API_KEY` / `AI_MODEL` | Real AI provider; mock replies until set |
 | `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` / `SUPABASE_SERVICE_ROLE_KEY` | Future persistence phase |
 
@@ -120,12 +153,12 @@ See `.env.example`. The demo runs with **none** of these set.
 - [ ] Token mint address: **later only, with Isaac's explicit approval** — no token launch, fee, wallet or payment is authorised by this build
 - [ ] Deadline: building/submissions/voting end **7 Jan 2027 end of day UTC**
 
-## What remains once Vibed sandbox keys arrive
+## Remaining sandbox steps
 
-1. Verify Cards API docs: auth header, endpoints, payload/response shapes,
-   webhook event names and signature verification; replace the adapter
-   TODO placeholders.
-2. Set `VIBED_API_KEY` + `VIBED_API_BASE_URL` in `.env.local` (sandbox only)
-   and run the judge script end-to-end against sandbox.
-3. Map sandbox webhook payloads to `recordWebhook` event handling.
-4. Deploy a judge URL and submit the live link before 7 Jan 2027 UTC.
+1. Create the test key + webhook secret in the Vibed dashboard and set
+   the three `VIBED_*` env vars on the deployment (never in chat/repo).
+2. Run the judge script against sandbox: issue to an approved applicant,
+   top up, simulate a sandbox purchase, confirm signed webhooks land in
+   the Webhook Inbox and audit log.
+3. Submit the live link before 7 Jan 2027 end of day UTC. Token mint
+   only with Isaac's explicit approval.

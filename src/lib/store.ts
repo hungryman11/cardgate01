@@ -154,7 +154,7 @@ function seed(): DemoDb {
   ];
 
   const webhooks: WebhookEvent[] = [
-    { id: "evt-001", at: now, source: "vibed-cards-sandbox", type: "card.topup.succeeded", payload: { cardId: "card-001", amountUsd: 250, note: "Mock event from seed data." } },
+    { id: "evt-001", at: now, source: "demo-simulate", type: "card.topup.succeeded", payload: { cardId: "card-001", amountUsd: 250, note: "Mock event from seed data." } },
   ];
 
   return { applicants, cards, transactions, controls, audit, webhooks, seq: 100 };
@@ -298,6 +298,7 @@ export function recordIssuedCard(input: {
   spendLimitUsd?: number;
   allowedCategories?: string[];
   adapterMode: string;
+  providerStatus?: string;
 }): { card: VirtualCard } | { error: string } {
   const applicantRecord = getApplicant(input.applicantId);
   if (!applicantRecord) return { error: "applicant not found" };
@@ -324,6 +325,8 @@ export function recordIssuedCard(input: {
     spendLimitUsd: input.spendLimitUsd ?? db().controls.defaultSpendLimitUsd,
     allowedCategories: input.allowedCategories?.length ? input.allowedCategories : [...db().controls.allowedCategories],
     providerCardId: input.providerCardId,
+    adapterMode: input.adapterMode === "sandbox" ? "sandbox" : "mock",
+    providerStatus: input.providerStatus,
     issuedAt: now,
     updatedAt: now,
   };
@@ -371,6 +374,35 @@ export function applyTopUp(cardId: string, amountUsd: number, source: string): {
   return { card };
 }
 
+/** Sandbox top-ups answer 202 "processing": record pending, credit on webhook. */
+export function recordPendingTopUp(cardId: string, amountUsd: number, source: string): { card: VirtualCard } | { error: string } {
+  const card = db().cards.find((c) => c.id === cardId);
+  if (!card) return { error: "virtual card not found" };
+  card.updatedAt = new Date().toISOString();
+  db().transactions.unshift({
+    id: nextId("txn"), cardId: card.id, at: card.updatedAt, type: "topup",
+    merchant: "CardGate top-up (sandbox)", category: "Top-up",
+    amountUsd, status: "processing",
+    note: `Top-up processing via ${source}; balance credits on the topup.completed webhook.`,
+  });
+  appendAudit("card.topup_processing", card.id, `Virtual card •••• ${card.last4} top-up $${amountUsd} processing via ${source}. Awaiting topup.completed webhook.`);
+  return { card };
+}
+
+/** Complete a pending top-up (or credit directly if none was recorded). */
+export function completeTopUp(cardId: string, amountUsd: number, source: string): { card: VirtualCard } | { error: string } {
+  const pending = db().transactions.find(
+    (txn) => txn.cardId === cardId && txn.type === "topup" && txn.status === "processing" && txn.amountUsd === amountUsd
+  );
+  const result = applyTopUp(cardId, amountUsd, source);
+  if ("error" in result) return result;
+  if (pending) {
+    // applyTopUp wrote its own succeeded row; drop the pending placeholder.
+    db().transactions = db().transactions.filter((txn) => txn.id !== pending.id);
+  }
+  return result;
+}
+
 export function setCardFrozen(cardId: string, freeze: boolean, source: string): { card: VirtualCard } | { error: string } {
   const card = db().cards.find((c) => c.id === cardId);
   if (!card) return { error: "virtual card not found" };
@@ -407,44 +439,114 @@ export function listWebhooks(): WebhookEvent[] {
 }
 
 /**
- * Record an inbound Cards API webhook and apply its effect:
- *  - card.topup.succeeded  -> balance += amountUsd
- *  - card.transaction.succeeded -> balance -= amountUsd (if category allowed
- *    and balance/limit permit; otherwise recorded as declined)
- *  - card.transaction.declined -> transaction recorded, balance unchanged
- *  - card.issued -> audit only (issuance itself goes through the gate)
- *  - card.frozen / card.unfrozen -> status change
+ * Record an inbound Cards API webhook and apply its effect.
+ *
+ * Real Vibed envelope (docs, checked 2026-12-27):
+ *   { id, type, created_at, livemode, data: { card_id, client_ref, ... } }
+ * Events: card.issued, card.failed, card.transaction, card.otp,
+ * topup.completed, topup.failed, payment.completed/failed/expired/
+ * underpaid, balance.low, test.ping. Deliveries retry, so a provider
+ * event id already handled is acknowledged without re-applying effects.
+ *
+ * Legacy mock simulate payloads ({type:"card.topup.succeeded", cardId,
+ * amountUsd, merchant, category}) keep working for the demo buttons.
+ *
+ * Payloads are sanitised before storage: verification codes, card
+ * numbers, CVV and wallet/detail links are never stored or audit-logged.
  */
-export function recordWebhook(source: string, payload: Record<string, unknown>): WebhookEvent {
+const SENSITIVE_KEYS = new Set(["code", "number", "cvv", "details_url", "wallet_link", "pan"]);
+
+function sanitise(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sanitise);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = SENSITIVE_KEYS.has(k.toLowerCase()) ? "[redacted]" : sanitise(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function inferCategory(merchant: string, explicit?: unknown): string {
+  if (typeof explicit === "string" && explicit) return explicit;
+  const m = merchant.toLowerCase();
+  if (/crypto|binance|coinbase|exchange/.test(m)) return "Cash-like / Crypto";
+  if (/saas|software|github|figma|notion|slack|zoom|hosting|cloud/.test(m)) return "Software & SaaS";
+  if (/ads|advertis|meta|google ads/.test(m)) return "Advertising";
+  if (/airline|hotel|travel|flight/.test(m)) return "Travel";
+  if (/grocer|supermarket|food/.test(m)) return "Groceries";
+  return "Software & SaaS"; // demo default; real MCC mapping is a Phase 2 item
+}
+
+export function recordWebhook(
+  source: string,
+  payload: Record<string, unknown>,
+  opts: { verified?: boolean } = {}
+): WebhookEvent {
   const type = typeof payload.type === "string" ? payload.type : "event.received";
-  const event: WebhookEvent = { id: nextId("evt"), at: new Date().toISOString(), source, type, payload };
+  const providerEventId = typeof payload.id === "string" ? payload.id : undefined;
+
+  if (providerEventId) {
+    const seen = db().webhooks.find((w) => w.providerEventId === providerEventId);
+    if (seen) {
+      appendAudit("webhook.duplicate_ignored", seen.id, `${source} redelivered ${type} (${providerEventId}); already handled, effects not re-applied.`, "System (webhook)");
+      return { ...seen, duplicate: true };
+    }
+  }
+
+  const event: WebhookEvent = {
+    id: nextId("evt"),
+    at: new Date().toISOString(),
+    source,
+    type,
+    payload: sanitise(payload) as Record<string, unknown>,
+    providerEventId,
+    verified: Boolean(opts.verified),
+  };
   db().webhooks.unshift(event);
-  appendAudit("webhook.received", event.id, `${source} sent ${type}.`, "System (webhook)");
+  appendAudit(
+    "webhook.received",
+    event.id,
+    `${source} sent ${type}${event.verified ? " (signature verified)" : " (unverified demo/simulate path)"}.`,
+    "System (webhook)"
+  );
 
-  const cardId = typeof payload.cardId === "string" ? payload.cardId : "";
-  const card = db().cards.find((c) => c.id === cardId || c.providerCardId === cardId);
-  const amount = typeof payload.amountUsd === "number" ? payload.amountUsd : 0;
+  const data = (payload.data && typeof payload.data === "object" ? payload.data : {}) as Record<string, unknown>;
+  const payment = (data.payment && typeof data.payment === "object" ? data.payment : {}) as Record<string, unknown>;
+  const cardRef =
+    (typeof data.card_id === "string" && data.card_id) ||
+    (typeof payment.card_id === "string" && payment.card_id) ||
+    (typeof payload.cardId === "string" && payload.cardId) ||
+    "";
+  const clientRef = typeof data.client_ref === "string" ? data.client_ref : "";
+  const card =
+    db().cards.find((c) => c.id === cardRef || c.providerCardId === cardRef) ||
+    (clientRef ? [...db().cards].reverse().find((c) => c.applicantId === clientRef) : undefined);
+  const rawAmount =
+    typeof data.amount_usd === "number" ? data.amount_usd :
+    typeof payload.amountUsd === "number" ? payload.amountUsd : 0;
+  const amount = Math.abs(rawAmount);
 
-  if (card && type === "card.topup.succeeded" && amount > 0) {
-    applyTopUp(card.id, amount, `webhook ${event.id}`);
-  } else if (card && (type === "card.transaction.succeeded" || type === "card.transaction.declined") && amount > 0) {
-    const category = typeof payload.category === "string" ? payload.category : "Software & SaaS";
-    const merchant = typeof payload.merchant === "string" ? payload.merchant : "Demo merchant (fictional)";
+  const applyPurchase = (merchant: string, category: string, providerDeclined: boolean) => {
+    if (!card || amount <= 0) return;
     const categoryAllowed = card.allowedCategories.includes(category);
     const withinBalance = amount <= card.balanceUsd;
     const withinLimit = amount <= card.spendLimitUsd;
-    const succeeded = type === "card.transaction.succeeded" && card.status === "active" && categoryAllowed && withinBalance && withinLimit;
+    const succeeded = !providerDeclined && card.status === "active" && categoryAllowed && withinBalance && withinLimit;
     if (succeeded) card.balanceUsd = Math.round((card.balanceUsd - amount) * 100) / 100;
     card.updatedAt = new Date().toISOString();
     const reason = succeeded
       ? "Within limit, allowed category, sufficient balance."
-      : card.status !== "active"
-        ? `Declined: virtual card is ${card.status}.`
-        : !categoryAllowed
-          ? `Declined: category "${category}" is not allowed by CardGate controls.`
-          : !withinLimit
-            ? `Declined: $${amount} exceeds spend limit $${card.spendLimitUsd}.`
-            : "Declined: insufficient balance.";
+      : providerDeclined
+        ? "Declined by the card provider (sandbox simulation or issuer decline)."
+        : card.status !== "active"
+          ? `Declined: virtual card is ${card.status}.`
+          : !categoryAllowed
+            ? `Declined: category "${category}" is not allowed by CardGate controls.`
+            : !withinLimit
+              ? `Declined: $${amount} exceeds spend limit $${card.spendLimitUsd}.`
+              : "Declined: insufficient balance.";
     db().transactions.unshift({
       id: nextId("txn"), cardId: card.id, at: card.updatedAt,
       type: succeeded ? "purchase" : "declined", merchant, category,
@@ -456,12 +558,79 @@ export function recordWebhook(source: string, payload: Record<string, unknown>):
       `${merchant} $${amount} (${category}) on virtual card •••• ${card.last4}. ${reason} Balance $${card.balanceUsd}.`,
       "System (webhook)"
     );
-  } else if (card && type === "card.frozen") {
-    setCardFrozen(card.id, true, `webhook ${event.id}`);
-  } else if (card && type === "card.unfrozen") {
-    setCardFrozen(card.id, false, `webhook ${event.id}`);
-  } else if (type === "card.issued") {
-    appendAudit("card.issued_webhook", card?.id ?? event.id, "Cards API confirmed virtual card issuance (mock/sandbox event).", "System (webhook)");
+  };
+
+  switch (type) {
+    case "topup.completed":
+    case "card.topup.succeeded": // legacy mock simulate type
+      if (card && amount > 0) completeTopUp(card.id, amount, `webhook ${event.id}`);
+      break;
+    case "topup.failed": {
+      if (card) {
+        const pending = db().transactions.find(
+          (txn) => txn.cardId === card.id && txn.type === "topup" && txn.status === "processing" && txn.amountUsd === amount
+        );
+        if (pending) { pending.status = "declined"; pending.note = "Top-up failed; amount refunded to the API balance by the provider."; }
+        appendAudit("card.topup_failed", card.id, `Top-up $${amount} failed for virtual card •••• ${card.last4}; provider refunds the API balance. Balance unchanged $${card.balanceUsd}.`, "System (webhook)");
+      }
+      break;
+    }
+    case "card.transaction": {
+      const merchant =
+        (typeof data.merchant === "string" && data.merchant) ||
+        (typeof data.description === "string" && data.description) ||
+        "Sandbox merchant";
+      const status = typeof data.status === "string" ? data.status.toLowerCase() : "";
+      const declined = status === "declined" || status === "failed" || Boolean(data.decline_reason) || data.outcome === "declined";
+      // Positive amounts on this event are top-ups/refunds; topup.completed
+      // already credits those, so only purchases (negative or status-led)
+      // are applied here to avoid double-crediting.
+      if (rawAmount < 0 || declined || status === "success" || status === "approved") {
+        applyPurchase(merchant, inferCategory(merchant, data.category), declined);
+      } else {
+        appendAudit("card.transaction", card?.id ?? event.id, `Provider transaction event $${amount} recorded without balance change (top-up/refund credited via its own event).`, "System (webhook)");
+      }
+      break;
+    }
+    case "card.transaction.succeeded": // legacy mock simulate type
+    case "card.transaction.declined": {
+      const merchant = typeof payload.merchant === "string" ? payload.merchant : "Demo merchant (fictional)";
+      applyPurchase(merchant, inferCategory(merchant, payload.category), type === "card.transaction.declined");
+      break;
+    }
+    case "card.issued":
+      if (card) {
+        card.providerStatus = typeof data.status === "string" ? data.status : card.providerStatus;
+        if (typeof data.last4 === "string") card.last4 = data.last4;
+        card.updatedAt = new Date().toISOString();
+      }
+      appendAudit("card.issued_webhook", card?.id ?? event.id, "Cards API confirmed virtual card issuance.", "System (webhook)");
+      break;
+    case "card.failed":
+      if (card) { card.status = "closed"; card.providerStatus = "failed"; card.updatedAt = new Date().toISOString(); }
+      appendAudit("card.failed", card?.id ?? event.id, `Virtual card failed at the provider${typeof data.reason === "string" ? `: ${data.reason}` : ""}. Price/top-ups refunded to the API balance per provider docs.`, "System (webhook)");
+      break;
+    case "card.frozen":
+      if (card) setCardFrozen(card.id, true, `webhook ${event.id}`);
+      break;
+    case "card.unfrozen":
+      if (card) setCardFrozen(card.id, false, `webhook ${event.id}`);
+      break;
+    case "card.otp":
+      // Code itself was redacted by sanitise(); never stored or logged.
+      appendAudit("card.otp_received", card?.id ?? event.id, "Verification code arrived for the cardholder (code redacted, not stored).", "System (webhook)");
+      break;
+    case "balance.low":
+      appendAudit("api.balance_low", event.id, "Vibed API balance is below $25 (sandbox fake balance). No funds are added by CardGate.", "System (webhook)");
+      break;
+    case "test.ping":
+      appendAudit("webhook.test_ping", event.id, "Vibed dashboard test event received and acknowledged.", "System (webhook)");
+      break;
+    default:
+      if (type.startsWith("payment.")) {
+        appendAudit(`webhook.${type}`, card?.id ?? event.id, `Customer payment event ${type} recorded; card balance changes arrive via topup/card events, so nothing was credited here.`, "System (webhook)");
+      }
+      break;
   }
 
   return event;

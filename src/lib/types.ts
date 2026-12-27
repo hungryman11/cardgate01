@@ -48,7 +48,9 @@ export interface VirtualCard {
   balanceUsd: number;
   spendLimitUsd: number;
   allowedCategories: string[];
-  providerCardId: string; // mock/sandbox adapter id
+  providerCardId: string; // mock id, or Vibed sandbox id (pp_test_…)
+  adapterMode?: "mock" | "sandbox"; // mode the card was issued in
+  providerStatus?: string; // last status reported by the Cards API
   issuedAt: string;
   updatedAt: string;
 }
@@ -61,7 +63,7 @@ export interface CardTransaction {
   merchant: string;
   category: string;
   amountUsd: number;
-  status: "succeeded" | "declined";
+  status: "succeeded" | "declined" | "processing";
   note: string;
 }
 
@@ -87,7 +89,10 @@ export interface WebhookEvent {
   at: string;
   source: string;
   type: string;
-  payload: Record<string, unknown>;
+  payload: Record<string, unknown>; // sanitised: never holds codes/PAN/CVV
+  providerEventId?: string; // Vibed event id, for duplicate suppression
+  verified?: boolean; // HMAC signature verified against the webhook secret
+  duplicate?: boolean; // true when this delivery was already handled
 }
 
 export const MERCHANT_CATEGORIES = [

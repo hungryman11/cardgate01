@@ -10,6 +10,7 @@ export default function CardsPage() {
   const [cards, setCards] = useState<VirtualCard[]>([]);
   const [transactions, setTransactions] = useState<CardTransaction[]>([]);
   const [adapterMode, setAdapterMode] = useState("mock");
+  const [adapterWarning, setAdapterWarning] = useState<string | null>(null);
   const [selectedApplicant, setSelectedApplicant] = useState("");
   const [spendLimit, setSpendLimit] = useState(500);
   const [topUpAmounts, setTopUpAmounts] = useState<Record<string, string>>({});
@@ -24,6 +25,7 @@ export default function CardsPage() {
     setCards(cData.cards || []);
     setTransactions(cData.transactions || []);
     setAdapterMode(cData.adapterMode || "mock");
+    setAdapterWarning(cData.adapterWarning || null);
     if (!selectedApplicant && aData.applicants?.length) {
       // Default to a non-approved applicant so judges see the gate first.
       const blocked = aData.applicants.find((a: Applicant) => a.kycStatus !== "approved");
@@ -84,6 +86,7 @@ export default function CardsPage() {
         </p>
       </div>
 
+      {adapterWarning && <p className="rounded-md border border-amber-500/50 bg-amber-500/10 px-4 py-2 text-sm text-amber-300">{adapterWarning}</p>}
       {message && <p className="rounded-md border border-emerald-500/50 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-300">{message}</p>}
       {error && <p className="rounded-md border border-red-500/50 bg-red-500/10 px-4 py-2 text-sm text-red-300">{error}</p>}
 

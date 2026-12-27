@@ -10,10 +10,11 @@ export default function OverviewPage() {
   const [cards, setCards] = useState<VirtualCard[]>([]);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [adapterMode, setAdapterMode] = useState("mock");
+  const [adapterWarning, setAdapterWarning] = useState<string | null>(null);
 
   useEffect(() => {
     fetch("/api/applicants").then((r) => r.json()).then((d) => setApplicants(d.applicants || []));
-    fetch("/api/cards").then((r) => r.json()).then((d) => { setCards(d.cards || []); setAdapterMode(d.adapterMode || "mock"); });
+    fetch("/api/cards").then((r) => r.json()).then((d) => { setCards(d.cards || []); setAdapterMode(d.adapterMode || "mock"); setAdapterWarning(d.adapterWarning || null); });
     fetch("/api/audit").then((r) => r.json()).then((d) => setAudit(d.audit || []));
   }, []);
 
@@ -30,9 +31,13 @@ export default function OverviewPage() {
         <h1 className="text-2xl font-bold">CardGate overview</h1>
         <p className="mt-1 text-sm text-slate-400">
           Compliance before issuance. Cards API adapter mode: <span className="font-semibold text-accent">{adapterMode}</span>
-          {adapterMode === "mock" ? " — no sandbox keys configured, no real cards or funds." : " — sandbox keys configured."}
+          {adapterMode === "mock" ? " — no sandbox test key configured, no real cards or funds." : " — Vibed sandbox (vbd_test_ key), fake balance, no real cards or funds."}
         </p>
       </div>
+
+      {adapterWarning && (
+        <p className="rounded-md border border-amber-500/50 bg-amber-500/10 px-4 py-2 text-sm text-amber-300">{adapterWarning}</p>
+      )}
 
       <div className="rounded-xl border border-accent/50 bg-accent/10 p-5">
         <p className="font-semibold text-accent">The compliance gate</p>
