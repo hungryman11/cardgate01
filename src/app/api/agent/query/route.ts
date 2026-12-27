@@ -10,6 +10,6 @@ export async function POST(req: Request) {
   const question = String(body.question || "").trim();
   if (!question) return NextResponse.json({ error: "question is required" }, { status: 400 });
   const result = await answerAgentQuery(question);
-  appendAudit("agent.query", "public-agent", `External agent asked: "${question.slice(0, 120)}"`, "External agent (demo)");
+  await appendAudit("agent.query", "public-agent", `External agent asked: "${question.slice(0, 120)}"`, "External agent (demo)");
   return NextResponse.json(result);
 }

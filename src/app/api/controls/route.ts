@@ -4,7 +4,7 @@ import { getControls, updateControls } from "@/lib/store";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  return NextResponse.json({ controls: getControls() });
+  return NextResponse.json({ controls: await getControls() });
 }
 
 export async function PATCH(req: Request) {
@@ -19,5 +19,5 @@ export async function PATCH(req: Request) {
   if (Array.isArray(body.allowedCategories)) patch.allowedCategories = body.allowedCategories.map(String);
   if (typeof body.requireScreeningClear === "boolean") patch.requireScreeningClear = body.requireScreeningClear;
   if (typeof body.blockHighRisk === "boolean") patch.blockHighRisk = body.blockHighRisk;
-  return NextResponse.json({ controls: updateControls(patch) });
+  return NextResponse.json({ controls: await updateControls(patch) });
 }

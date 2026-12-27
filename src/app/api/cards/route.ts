@@ -1,14 +1,15 @@
 import { NextResponse } from "next/server";
-import { appendAudit, checkIssuanceGate, listCards, listTransactions, recordIssuedCard } from "@/lib/store";
+import { appendAudit, checkIssuanceGate, listCardsAndTransactions, recordIssuedCard } from "@/lib/store";
 import { adapterStatus, createCardholder, issueVirtualCard, VibedApiError } from "@/lib/adapters/vibed-cards";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   const status = adapterStatus();
+  const snapshot = await listCardsAndTransactions();
   return NextResponse.json({
-    cards: listCards(),
-    transactions: listTransactions(),
+    cards: snapshot.cards,
+    transactions: snapshot.transactions,
     adapterMode: status.mode,
     adapterWarning: status.warning,
   });
@@ -25,7 +26,7 @@ export async function POST(req: Request) {
   const applicantId = String(body.applicantId || "");
   if (!applicantId) return NextResponse.json({ error: "applicantId is required" }, { status: 400 });
 
-  const gate = checkIssuanceGate(applicantId);
+  const gate = await checkIssuanceGate(applicantId);
   if (!gate.ok) return NextResponse.json({ error: gate.error, blocked: true }, { status: 403 });
 
   const applicant = gate.applicant;
@@ -45,7 +46,7 @@ export async function POST(req: Request) {
       allowedCategories: Array.isArray(body.allowedCategories) ? body.allowedCategories.map(String) : [],
     });
 
-    const result = recordIssuedCard({
+    const result = await recordIssuedCard({
       applicantId: applicant.id,
       providerCardId: issued.data.providerCardId,
       last4: issued.data.last4,
@@ -56,7 +57,7 @@ export async function POST(req: Request) {
     });
     if ("error" in result) return NextResponse.json({ error: result.error, blocked: true }, { status: 403 });
 
-    appendAudit(
+    await appendAudit(
       "card.adapter_call",
       result.card.id,
       `Cards API adapter (${issued.mode} mode): client_ref ${applicant.id}, virtual card ${issued.data.providerCardId}, provider status ${issued.data.status}.`,
@@ -65,7 +66,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ card: result.card, adapterMode: issued.mode }, { status: 201 });
   } catch (err) {
     if (err instanceof VibedApiError) {
-      appendAudit("card.adapter_error", applicant.id, `Cards API sandbox issuance failed (${err.code}, HTTP ${err.status}): ${err.message}`, "System (Cards API adapter)");
+      await appendAudit("card.adapter_error", applicant.id, `Cards API sandbox issuance failed (${err.code}, HTTP ${err.status}): ${err.message}`, "System (Cards API adapter)");
       return NextResponse.json({ error: err.message, code: err.code }, { status: err.status >= 400 && err.status < 600 ? err.status : 502 });
     }
     throw err;

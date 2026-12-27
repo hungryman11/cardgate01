@@ -1,19 +1,22 @@
 /**
- * CardGate demo store — in-memory, seeded with fictional data.
+ * CardGate demo store — seeded fictional data, persisted across
+ * serverless instances when BLOB_READ_WRITE_TOKEN is configured
+ * (private Vercel Blob, one JSON state document; see persistence.ts).
+ * Without the token it falls back to process memory for local dev.
  *
- * Cloned from Isaac's hackathon shell store pattern. Runs with zero
- * external accounts or API keys; the Vibed Cards API adapter runs in
- * mock mode until sandbox keys are configured.
- *
- * THE COMPLIANCE GATE lives here: issueCardRecord() refuses to create a
- * virtual card for any applicant whose KYC status is not "approved",
+ * THE COMPLIANCE GATE lives here: recordIssuedCardSync() refuses to create
+ * a virtual card for any applicant whose KYC status is not "approved",
  * and logs the blocked attempt to the audit trail. That block is the
  * product judges should see.
  *
- * Note: in-memory state resets on server restart / redeploy. Fine for
- * demos; NOT production persistence. Swap internals for Supabase later —
- * exported signatures are the contract.
+ * Structure: synchronous *Sync functions operate on the state bound to
+ * the current async context; exported async wrappers load state,
+ * run the sync function, and save on mutation. API routes must await
+ * the exported wrappers. Cross-instance concurrency is
+ * last-write-wins (demo-grade; documented in README).
  */
+import { AsyncLocalStorage } from "async_hooks";
+import { getBackend, hasBackendOverride, serializeState } from "./persistence";
 import type {
   Applicant,
   AuditEntry,
@@ -24,7 +27,7 @@ import type {
   WebhookEvent,
 } from "./types";
 
-interface DemoDb {
+export interface DemoDb {
   applicants: Applicant[];
   cards: VirtualCard[];
   transactions: CardTransaction[];
@@ -116,19 +119,19 @@ function seed(): DemoDb {
       id: "card-001", applicantId: "app-001", holderName: "Amara O. (fictional)", last4: "4217",
       status: "active", currency: "USD", balanceUsd: 184.5, spendLimitUsd: 500,
       allowedCategories: ["Software & SaaS", "Education", "Office & Equipment"],
-      providerCardId: "card_mock_amara", issuedAt: now, updatedAt: now,
+      providerCardId: "card_mock_amara", adapterMode: "mock", issuedAt: now, updatedAt: now,
     },
     {
       id: "card-002", applicantId: "app-002", holderName: "Kwame M. (fictional)", last4: "9034",
       status: "active", currency: "USD", balanceUsd: 96.2, spendLimitUsd: 300,
       allowedCategories: ["Software & SaaS", "Office & Equipment"],
-      providerCardId: "card_mock_kwame", issuedAt: now, updatedAt: now,
+      providerCardId: "card_mock_kwame", adapterMode: "mock", issuedAt: now, updatedAt: now,
     },
     {
       id: "card-007", applicantId: "app-007", holderName: "Efua D. (fictional)", last4: "6651",
       status: "frozen", currency: "USD", balanceUsd: 420, spendLimitUsd: 750,
       allowedCategories: ["Advertising", "Software & SaaS"],
-      providerCardId: "card_mock_efua", issuedAt: now, updatedAt: now,
+      providerCardId: "card_mock_efua", adapterMode: "mock", issuedAt: now, updatedAt: now,
     },
   ];
 
@@ -160,11 +163,66 @@ function seed(): DemoDb {
   return { applicants, cards, transactions, controls, audit, webhooks, seq: 100 };
 }
 
-const g = globalThis as unknown as { __cardgateDb?: DemoDb };
+const g = globalThis as unknown as { __cardgateDb?: DemoDb; __cardgateQueue?: Promise<unknown> };
+const als = new AsyncLocalStorage<DemoDb>();
+
 function db(): DemoDb {
+  const bound = als.getStore();
+  if (bound) return bound;
   if (!g.__cardgateDb) g.__cardgateDb = seed();
   return g.__cardgateDb;
 }
+
+function isValidState(value: unknown): value is DemoDb {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    Array.isArray(v.applicants) &&
+    Array.isArray(v.cards) &&
+    Array.isArray(v.transactions) &&
+    Array.isArray(v.audit) &&
+    Array.isArray(v.webhooks) &&
+    Boolean(v.controls) &&
+    typeof v.seq === "number"
+  );
+}
+
+/**
+ * Load state, run `fn` against it, save if mutating. Operations are
+ * serialised within this instance; across instances last-write-wins.
+ * Seed-on-first-load: an empty/corrupt blob is replaced with the seed
+ * dataset and saved immediately so other instances converge on it.
+ */
+async function withStore<T>(mutate: boolean, fn: () => T): Promise<T> {
+  const run = async (): Promise<T> => {
+    const backend = getBackend();
+    if (backend.kind === "memory" && !hasBackendOverride()) {
+      // Local fallback: process-memory state, no serialisation needed.
+      return als.run(db(), fn);
+    }
+    const raw = await backend.load();
+    let state: DemoDb | null = null;
+    if (raw) {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (isValidState(parsed)) state = parsed;
+      } catch {
+        state = null;
+      }
+    }
+    const seeded = state === null;
+    const finalState: DemoDb = state ?? seed();
+    const result = als.run(finalState, fn);
+    if (mutate || seeded) await backend.save(serializeState(finalState));
+    return result;
+  };
+  const queued = (g.__cardgateQueue ?? Promise.resolve()).then(run, run);
+  g.__cardgateQueue = queued.catch(() => undefined);
+  return queued;
+}
+
+const read = <T,>(fn: () => T): Promise<T> => withStore(false, fn);
+const mutate = <T,>(fn: () => T): Promise<T> => withStore(true, fn);
 
 function nextId(prefix: string): string {
   const d = db();
@@ -172,7 +230,7 @@ function nextId(prefix: string): string {
   return `${prefix}-${d.seq}`;
 }
 
-export function appendAudit(action: string, subject: string, evidence: string, actor = DEMO_ACTOR): AuditEntry {
+function appendAuditSync(action: string, subject: string, evidence: string, actor = DEMO_ACTOR): AuditEntry {
   const entry: AuditEntry = { id: nextId("audit"), at: new Date().toISOString(), actor, action, subject, evidence };
   db().audit.unshift(entry);
   return entry;
@@ -180,15 +238,15 @@ export function appendAudit(action: string, subject: string, evidence: string, a
 
 /* ---------------- Applicants / KYC workflow ---------------- */
 
-export function listApplicants(): Applicant[] {
+function listApplicantsSync(): Applicant[] {
   return [...db().applicants].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-export function getApplicant(id: string): Applicant | null {
+function getApplicantSync(id: string): Applicant | null {
   return db().applicants.find((a) => a.id === id) ?? null;
 }
 
-export function createApplicant(input: {
+function createApplicantSync(input: {
   name: string;
   email?: string;
   country: string;
@@ -208,7 +266,7 @@ export function createApplicant(input: {
     updatedAt: now,
   });
   db().applicants.unshift(record);
-  appendAudit("applicant.created", record.id, `Applicant ${record.name} (${record.country}) entered KYC as pending. No virtual card may be issued yet.`);
+  appendAuditSync("applicant.created", record.id, `Applicant ${record.name} (${record.country}) entered KYC as pending. No virtual card may be issued yet.`);
   return record;
 }
 
@@ -217,7 +275,7 @@ export function createApplicant(input: {
  * Approving requires a complete checklist; if programme controls require
  * clear screening, a flagged screening blocks approval too.
  */
-export function updateApplicant(
+function updateApplicantSync(
   id: string,
   patch: {
     kycStatus?: KycStatus;
@@ -226,13 +284,13 @@ export function updateApplicant(
     risk?: Applicant["risk"];
   }
 ): { applicant: Applicant } | { error: string } {
-  const record = getApplicant(id);
+  const record = getApplicantSync(id);
   if (!record) return { error: "applicant not found" };
   const before = record.kycStatus;
 
   if (patch.checklist) {
     record.checklist = { ...record.checklist, ...patch.checklist };
-    appendAudit("applicant.checklist_updated", id, `KYC checklist updated for ${record.name}: ${JSON.stringify(record.checklist)}.`);
+    appendAuditSync("applicant.checklist_updated", id, `KYC checklist updated for ${record.name}: ${JSON.stringify(record.checklist)}.`);
   }
   if (patch.risk) record.risk = patch.risk;
   if (patch.decisionNote !== undefined) record.decisionNote = patch.decisionNote;
@@ -250,7 +308,7 @@ export function updateApplicant(
           : "Mock screening clear: no sanctions or PEP match.",
         screenedAt: new Date().toISOString(),
       };
-      appendAudit("applicant.screening_completed", id, record.screening.summary, "System (mock screening)");
+      appendAuditSync("applicant.screening_completed", id, record.screening.summary, "System (mock screening)");
     }
     if (patch.kycStatus === "approved") {
       const complete = Object.values(record.checklist).every(Boolean);
@@ -268,7 +326,7 @@ export function updateApplicant(
     const action =
       patch.kycStatus === "approved" ? "applicant.approved" :
       patch.kycStatus === "rejected" ? "applicant.rejected" : "applicant.status_changed";
-    appendAudit(action, id, `KYC status ${before} -> ${patch.kycStatus} for ${record.name}. ${record.decisionNote}`.trim());
+    appendAuditSync(action, id, `KYC status ${before} -> ${patch.kycStatus} for ${record.name}. ${record.decisionNote}`.trim());
   }
 
   record.updatedAt = new Date().toISOString();
@@ -277,11 +335,11 @@ export function updateApplicant(
 
 /* ---------------- Virtual cards (compliance gate) ---------------- */
 
-export function listCards(): VirtualCard[] {
+function listCardsSync(): VirtualCard[] {
   return [...db().cards].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-export function listTransactions(cardId?: string): CardTransaction[] {
+function listTransactionsSync(cardId?: string): CardTransaction[] {
   const all = [...db().transactions].sort((a, b) => b.at.localeCompare(a.at));
   return cardId ? all.filter((t) => t.cardId === cardId) : all;
 }
@@ -291,7 +349,7 @@ export function listTransactions(cardId?: string): CardTransaction[] {
  * again (defence in depth): non-approved applicants can never get a card
  * record, and the blocked attempt is audit-logged.
  */
-export function recordIssuedCard(input: {
+function recordIssuedCardSync(input: {
   applicantId: string;
   providerCardId: string;
   last4: string;
@@ -300,10 +358,10 @@ export function recordIssuedCard(input: {
   adapterMode: string;
   providerStatus?: string;
 }): { card: VirtualCard } | { error: string } {
-  const applicantRecord = getApplicant(input.applicantId);
+  const applicantRecord = getApplicantSync(input.applicantId);
   if (!applicantRecord) return { error: "applicant not found" };
   if (applicantRecord.kycStatus !== "approved") {
-    appendAudit(
+    appendAuditSync(
       "card.issuance_blocked",
       applicantRecord.id,
       `Virtual card issuance BLOCKED for ${applicantRecord.name}: KYC status is "${applicantRecord.kycStatus}", not "approved". Compliance gate held.`,
@@ -331,7 +389,7 @@ export function recordIssuedCard(input: {
     updatedAt: now,
   };
   db().cards.unshift(card);
-  appendAudit(
+  appendAuditSync(
     "card.issued",
     card.id,
     `Virtual card •••• ${card.last4} issued to KYC-approved ${applicantRecord.name} via Cards API (${input.adapterMode} mode). Limit $${card.spendLimitUsd}; categories: ${card.allowedCategories.join(", ")}.`
@@ -340,11 +398,11 @@ export function recordIssuedCard(input: {
 }
 
 /** Pre-flight gate check for the API layer, before any adapter call. */
-export function checkIssuanceGate(applicantId: string): { ok: true; applicant: Applicant } | { ok: false; error: string } {
-  const applicantRecord = getApplicant(applicantId);
+function checkIssuanceGateSync(applicantId: string): { ok: true; applicant: Applicant } | { ok: false; error: string } {
+  const applicantRecord = getApplicantSync(applicantId);
   if (!applicantRecord) return { ok: false, error: "applicant not found" };
   if (applicantRecord.kycStatus !== "approved") {
-    appendAudit(
+    appendAuditSync(
       "card.issuance_blocked",
       applicantRecord.id,
       `Virtual card issuance BLOCKED for ${applicantRecord.name}: KYC status is "${applicantRecord.kycStatus}", not "approved". No Cards API call was made.`,
@@ -358,7 +416,7 @@ export function checkIssuanceGate(applicantId: string): { ok: true; applicant: A
   return { ok: true, applicant: applicantRecord };
 }
 
-export function applyTopUp(cardId: string, amountUsd: number, source: string): { card: VirtualCard } | { error: string } {
+function applyTopUpSync(cardId: string, amountUsd: number, source: string): { card: VirtualCard } | { error: string } {
   const card = db().cards.find((c) => c.id === cardId);
   if (!card) return { error: "virtual card not found" };
   if (card.status !== "active") return { error: `Cannot top up a ${card.status} virtual card.` };
@@ -370,12 +428,12 @@ export function applyTopUp(cardId: string, amountUsd: number, source: string): {
     merchant: "CardGate top-up (mock/sandbox)", category: "Top-up",
     amountUsd, status: "succeeded", note: `Top-up via ${source}. New balance $${card.balanceUsd}.`,
   });
-  appendAudit("card.topup", card.id, `Virtual card •••• ${card.last4} topped up $${amountUsd} via ${source}. Balance $${card.balanceUsd}.`);
+  appendAuditSync("card.topup", card.id, `Virtual card •••• ${card.last4} topped up $${amountUsd} via ${source}. Balance $${card.balanceUsd}.`);
   return { card };
 }
 
 /** Sandbox top-ups answer 202 "processing": record pending, credit on webhook. */
-export function recordPendingTopUp(cardId: string, amountUsd: number, source: string): { card: VirtualCard } | { error: string } {
+function recordPendingTopUpSync(cardId: string, amountUsd: number, source: string): { card: VirtualCard } | { error: string } {
   const card = db().cards.find((c) => c.id === cardId);
   if (!card) return { error: "virtual card not found" };
   card.updatedAt = new Date().toISOString();
@@ -385,56 +443,56 @@ export function recordPendingTopUp(cardId: string, amountUsd: number, source: st
     amountUsd, status: "processing",
     note: `Top-up processing via ${source}; balance credits on the topup.completed webhook.`,
   });
-  appendAudit("card.topup_processing", card.id, `Virtual card •••• ${card.last4} top-up $${amountUsd} processing via ${source}. Awaiting topup.completed webhook.`);
+  appendAuditSync("card.topup_processing", card.id, `Virtual card •••• ${card.last4} top-up $${amountUsd} processing via ${source}. Awaiting topup.completed webhook.`);
   return { card };
 }
 
 /** Complete a pending top-up (or credit directly if none was recorded). */
-export function completeTopUp(cardId: string, amountUsd: number, source: string): { card: VirtualCard } | { error: string } {
+function completeTopUpSync(cardId: string, amountUsd: number, source: string): { card: VirtualCard } | { error: string } {
   const pending = db().transactions.find(
     (txn) => txn.cardId === cardId && txn.type === "topup" && txn.status === "processing" && txn.amountUsd === amountUsd
   );
-  const result = applyTopUp(cardId, amountUsd, source);
+  const result = applyTopUpSync(cardId, amountUsd, source);
   if ("error" in result) return result;
   if (pending) {
-    // applyTopUp wrote its own succeeded row; drop the pending placeholder.
+    // applyTopUpSync wrote its own succeeded row; drop the pending placeholder.
     db().transactions = db().transactions.filter((txn) => txn.id !== pending.id);
   }
   return result;
 }
 
-export function setCardFrozen(cardId: string, freeze: boolean, source: string): { card: VirtualCard } | { error: string } {
+function setCardFrozenSync(cardId: string, freeze: boolean, source: string): { card: VirtualCard } | { error: string } {
   const card = db().cards.find((c) => c.id === cardId);
   if (!card) return { error: "virtual card not found" };
   card.status = freeze ? "frozen" : "active";
   card.updatedAt = new Date().toISOString();
-  appendAudit(freeze ? "card.frozen" : "card.unfrozen", card.id, `Virtual card •••• ${card.last4} ${freeze ? "frozen" : "unfrozen"} via ${source}.`);
+  appendAuditSync(freeze ? "card.frozen" : "card.unfrozen", card.id, `Virtual card •••• ${card.last4} ${freeze ? "frozen" : "unfrozen"} via ${source}.`);
   return { card };
 }
 
 /* ---------------- Programme controls ---------------- */
 
-export function getControls(): ProgrammeControls {
+function getControlsSync(): ProgrammeControls {
   return { ...db().controls, allowedCategories: [...db().controls.allowedCategories] };
 }
 
-export function updateControls(patch: Partial<ProgrammeControls>): ProgrammeControls {
+function updateControlsSync(patch: Partial<ProgrammeControls>): ProgrammeControls {
   Object.assign(db().controls, patch);
-  appendAudit(
+  appendAuditSync(
     "controls.updated",
     "programme-controls",
     `Controls updated: default limit $${db().controls.defaultSpendLimitUsd}, approval threshold $${db().controls.approvalThresholdUsd}, categories [${db().controls.allowedCategories.join(", ")}], requireScreeningClear=${db().controls.requireScreeningClear}, blockHighRisk=${db().controls.blockHighRisk}.`
   );
-  return getControls();
+  return getControlsSync();
 }
 
 /* ---------------- Audit & webhooks ---------------- */
 
-export function listAudit(): AuditEntry[] {
+function listAuditSync(): AuditEntry[] {
   return [...db().audit];
 }
 
-export function listWebhooks(): WebhookEvent[] {
+function listWebhooksSync(): WebhookEvent[] {
   return [...db().webhooks];
 }
 
@@ -479,7 +537,7 @@ function inferCategory(merchant: string, explicit?: unknown): string {
   return "Software & SaaS"; // demo default; real MCC mapping is a Phase 2 item
 }
 
-export function recordWebhook(
+function recordWebhookSync(
   source: string,
   payload: Record<string, unknown>,
   opts: { verified?: boolean } = {}
@@ -490,7 +548,7 @@ export function recordWebhook(
   if (providerEventId) {
     const seen = db().webhooks.find((w) => w.providerEventId === providerEventId);
     if (seen) {
-      appendAudit("webhook.duplicate_ignored", seen.id, `${source} redelivered ${type} (${providerEventId}); already handled, effects not re-applied.`, "System (webhook)");
+      appendAuditSync("webhook.duplicate_ignored", seen.id, `${source} redelivered ${type} (${providerEventId}); already handled, effects not re-applied.`, "System (webhook)");
       return { ...seen, duplicate: true };
     }
   }
@@ -505,7 +563,7 @@ export function recordWebhook(
     verified: Boolean(opts.verified),
   };
   db().webhooks.unshift(event);
-  appendAudit(
+  appendAuditSync(
     "webhook.received",
     event.id,
     `${source} sent ${type}${event.verified ? " (signature verified)" : " (unverified demo/simulate path)"}.`,
@@ -552,7 +610,7 @@ export function recordWebhook(
       type: succeeded ? "purchase" : "declined", merchant, category,
       amountUsd: amount, status: succeeded ? "succeeded" : "declined", note: reason,
     });
-    appendAudit(
+    appendAuditSync(
       succeeded ? "card.transaction" : "card.transaction_declined",
       card.id,
       `${merchant} $${amount} (${category}) on virtual card •••• ${card.last4}. ${reason} Balance $${card.balanceUsd}.`,
@@ -563,7 +621,7 @@ export function recordWebhook(
   switch (type) {
     case "topup.completed":
     case "card.topup.succeeded": // legacy mock simulate type
-      if (card && amount > 0) completeTopUp(card.id, amount, `webhook ${event.id}`);
+      if (card && amount > 0) completeTopUpSync(card.id, amount, `webhook ${event.id}`);
       break;
     case "topup.failed": {
       if (card) {
@@ -571,7 +629,7 @@ export function recordWebhook(
           (txn) => txn.cardId === card.id && txn.type === "topup" && txn.status === "processing" && txn.amountUsd === amount
         );
         if (pending) { pending.status = "declined"; pending.note = "Top-up failed; amount refunded to the API balance by the provider."; }
-        appendAudit("card.topup_failed", card.id, `Top-up $${amount} failed for virtual card •••• ${card.last4}; provider refunds the API balance. Balance unchanged $${card.balanceUsd}.`, "System (webhook)");
+        appendAuditSync("card.topup_failed", card.id, `Top-up $${amount} failed for virtual card •••• ${card.last4}; provider refunds the API balance. Balance unchanged $${card.balanceUsd}.`, "System (webhook)");
       }
       break;
     }
@@ -588,7 +646,7 @@ export function recordWebhook(
       if (rawAmount < 0 || declined || status === "success" || status === "approved") {
         applyPurchase(merchant, inferCategory(merchant, data.category), declined);
       } else {
-        appendAudit("card.transaction", card?.id ?? event.id, `Provider transaction event $${amount} recorded without balance change (top-up/refund credited via its own event).`, "System (webhook)");
+        appendAuditSync("card.transaction", card?.id ?? event.id, `Provider transaction event $${amount} recorded without balance change (top-up/refund credited via its own event).`, "System (webhook)");
       }
       break;
     }
@@ -604,31 +662,31 @@ export function recordWebhook(
         if (typeof data.last4 === "string") card.last4 = data.last4;
         card.updatedAt = new Date().toISOString();
       }
-      appendAudit("card.issued_webhook", card?.id ?? event.id, "Cards API confirmed virtual card issuance.", "System (webhook)");
+      appendAuditSync("card.issued_webhook", card?.id ?? event.id, "Cards API confirmed virtual card issuance.", "System (webhook)");
       break;
     case "card.failed":
       if (card) { card.status = "closed"; card.providerStatus = "failed"; card.updatedAt = new Date().toISOString(); }
-      appendAudit("card.failed", card?.id ?? event.id, `Virtual card failed at the provider${typeof data.reason === "string" ? `: ${data.reason}` : ""}. Price/top-ups refunded to the API balance per provider docs.`, "System (webhook)");
+      appendAuditSync("card.failed", card?.id ?? event.id, `Virtual card failed at the provider${typeof data.reason === "string" ? `: ${data.reason}` : ""}. Price/top-ups refunded to the API balance per provider docs.`, "System (webhook)");
       break;
     case "card.frozen":
-      if (card) setCardFrozen(card.id, true, `webhook ${event.id}`);
+      if (card) setCardFrozenSync(card.id, true, `webhook ${event.id}`);
       break;
     case "card.unfrozen":
-      if (card) setCardFrozen(card.id, false, `webhook ${event.id}`);
+      if (card) setCardFrozenSync(card.id, false, `webhook ${event.id}`);
       break;
     case "card.otp":
       // Code itself was redacted by sanitise(); never stored or logged.
-      appendAudit("card.otp_received", card?.id ?? event.id, "Verification code arrived for the cardholder (code redacted, not stored).", "System (webhook)");
+      appendAuditSync("card.otp_received", card?.id ?? event.id, "Verification code arrived for the cardholder (code redacted, not stored).", "System (webhook)");
       break;
     case "balance.low":
-      appendAudit("api.balance_low", event.id, "Vibed API balance is below $25 (sandbox fake balance). No funds are added by CardGate.", "System (webhook)");
+      appendAuditSync("api.balance_low", event.id, "Vibed API balance is below $25 (sandbox fake balance). No funds are added by CardGate.", "System (webhook)");
       break;
     case "test.ping":
-      appendAudit("webhook.test_ping", event.id, "Vibed dashboard test event received and acknowledged.", "System (webhook)");
+      appendAuditSync("webhook.test_ping", event.id, "Vibed dashboard test event received and acknowledged.", "System (webhook)");
       break;
     default:
       if (type.startsWith("payment.")) {
-        appendAudit(`webhook.${type}`, card?.id ?? event.id, `Customer payment event ${type} recorded; card balance changes arrive via topup/card events, so nothing was credited here.`, "System (webhook)");
+        appendAuditSync(`webhook.${type}`, card?.id ?? event.id, `Customer payment event ${type} recorded; card balance changes arrive via topup/card events, so nothing was credited here.`, "System (webhook)");
       }
       break;
   }
@@ -636,7 +694,87 @@ export function recordWebhook(
   return event;
 }
 
-export function resetDemoData(): void {
-  g.__cardgateDb = seed();
-  appendAudit("demo.reset", "demo-data", "Demo data reset to the fictional CardGate seed dataset.");
+function resetDemoDataSync(): void {
+  const fresh = seed();
+  Object.assign(db(), fresh);
+  if (!als.getStore()) g.__cardgateDb = db();
+  appendAuditSync("demo.reset", "demo-data", "Demo data reset to the fictional CardGate seed dataset.");
 }
+
+/* ---------------- Public async API (persistence-aware) ----------------
+ * API routes await these. Reads load the latest persisted state;
+ * mutations load, apply, and save the whole state document.
+ */
+
+export const appendAudit = (
+  action: string,
+  subject: string,
+  evidence: string,
+  actor?: string
+): Promise<AuditEntry> => mutate(() => appendAuditSync(action, subject, evidence, actor));
+
+export const listApplicants = (): Promise<Applicant[]> => read(listApplicantsSync);
+export const getApplicant = (id: string): Promise<Applicant | null> => read(() => getApplicantSync(id));
+export const createApplicant = (
+  input: Parameters<typeof createApplicantSync>[0]
+): Promise<Applicant> => mutate(() => createApplicantSync(input));
+export const updateApplicant = (
+  id: string,
+  patch: Parameters<typeof updateApplicantSync>[1]
+): Promise<ReturnType<typeof updateApplicantSync>> => mutate(() => updateApplicantSync(id, patch));
+
+export const listCards = (): Promise<VirtualCard[]> => read(listCardsSync);
+export const listTransactions = (cardId?: string): Promise<CardTransaction[]> =>
+  read(() => listTransactionsSync(cardId));
+
+/** Cards + transactions from one consistent state load. */
+export const listCardsAndTransactions = (): Promise<{
+  cards: VirtualCard[];
+  transactions: CardTransaction[];
+}> => read(() => ({ cards: listCardsSync(), transactions: listTransactionsSync() }));
+
+export const recordIssuedCard = (
+  input: Parameters<typeof recordIssuedCardSync>[0]
+): Promise<ReturnType<typeof recordIssuedCardSync>> => mutate(() => recordIssuedCardSync(input));
+
+/**
+ * Gate check is a mutation: a blocked attempt writes an audit entry
+ * that must persist even though no card is issued.
+ */
+export const checkIssuanceGate = (
+  applicantId: string
+): Promise<ReturnType<typeof checkIssuanceGateSync>> => mutate(() => checkIssuanceGateSync(applicantId));
+
+export const applyTopUp = (
+  cardId: string,
+  amountUsd: number,
+  source: string
+): Promise<ReturnType<typeof applyTopUpSync>> => mutate(() => applyTopUpSync(cardId, amountUsd, source));
+
+export const recordPendingTopUp = (
+  cardId: string,
+  amountUsd: number,
+  source: string
+): Promise<ReturnType<typeof recordPendingTopUpSync>> =>
+  mutate(() => recordPendingTopUpSync(cardId, amountUsd, source));
+
+export const setCardFrozen = (
+  cardId: string,
+  freeze: boolean,
+  source: string
+): Promise<ReturnType<typeof setCardFrozenSync>> => mutate(() => setCardFrozenSync(cardId, freeze, source));
+
+export const getControls = (): Promise<ProgrammeControls> => read(getControlsSync);
+export const updateControls = (
+  patch: Partial<ProgrammeControls>
+): Promise<ProgrammeControls> => mutate(() => updateControlsSync(patch));
+
+export const listAudit = (): Promise<AuditEntry[]> => read(listAuditSync);
+export const listWebhooks = (): Promise<WebhookEvent[]> => read(listWebhooksSync);
+export const recordWebhook = (
+  source: string,
+  payload: Record<string, unknown>,
+  opts: { verified?: boolean } = {}
+): Promise<WebhookEvent> => mutate(() => recordWebhookSync(source, payload, opts));
+
+export const resetDemoData = (): Promise<void> => mutate(resetDemoDataSync);

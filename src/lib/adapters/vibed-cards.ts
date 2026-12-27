@@ -8,7 +8,10 @@
  *    (server-side only), `Idempotency-Key` header on every POST,
  *    `client_ref` = our applicant id.
  *  - Sandbox test keys start `vbd_test_`: fake $1,000 balance, responses
- *    carry `"livemode": false`, test card ids start `pp_test_`.
+ *    carry `"livemode": false`. Docs say test card ids start `pp_test_`,
+ *    but live sandbox ids observed 2026-12-27 differ (e.g.
+ *    "card_test_online…"), so sandbox cards are recognised by the
+ *    adapterMode recorded at issuance, never by id prefix.
  *  - POST /cards {type:"online", email, name, client_ref} issues an online
  *    virtual card (no phone needed, no first-top-up minimum, top-ups from
  *    $5). We use type "online" for demo applicants so no phone numbers are

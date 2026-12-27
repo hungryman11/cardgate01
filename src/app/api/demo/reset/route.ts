@@ -5,6 +5,6 @@ export const dynamic = "force-dynamic";
 
 /** One-click demo reset. Remove or auth-gate before any real deployment. */
 export async function POST() {
-  resetDemoData();
+  await resetDemoData();
   return NextResponse.json({ reset: true });
 }

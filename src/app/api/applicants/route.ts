@@ -4,7 +4,7 @@ import { createApplicant, listApplicants } from "@/lib/store";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  return NextResponse.json({ applicants: listApplicants() });
+  return NextResponse.json({ applicants: await listApplicants() });
 }
 
 export async function POST(req: Request) {
@@ -12,7 +12,7 @@ export async function POST(req: Request) {
   if (!body.name || !body.country) {
     return NextResponse.json({ error: "name and country are required" }, { status: 400 });
   }
-  const applicant = createApplicant({
+  const applicant = await createApplicant({
     name: String(body.name),
     email: body.email ? String(body.email) : undefined,
     country: String(body.country),

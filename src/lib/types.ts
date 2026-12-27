@@ -48,7 +48,7 @@ export interface VirtualCard {
   balanceUsd: number;
   spendLimitUsd: number;
   allowedCategories: string[];
-  providerCardId: string; // mock id, or Vibed sandbox id (pp_test_…)
+  providerCardId: string; // mock id (card_mock_…), or the Vibed sandbox card id as returned by the API
   adapterMode?: "mock" | "sandbox"; // mode the card was issued in
   providerStatus?: string; // last status reported by the Cards API
   issuedAt: string;
@@ -105,3 +105,18 @@ export const MERCHANT_CATEGORIES = [
   "Entertainment",
   "Cash-like / Crypto",
 ] as const;
+
+/**
+ * A card issued through the real Vibed sandbox. Recognition is by the
+ * adapter mode recorded at issuance, NOT by provider id prefix: live
+ * sandbox ids observed 2026-12-27 (e.g. "card_test_online…") do not
+ * match the pp_test_ prefix in the docs. Seeded mock cards
+ * (adapterMode "mock", providerCardId card_mock_…) stay local-only.
+ */
+export function isSandboxIssuedCard(card: Pick<VirtualCard, "adapterMode" | "providerCardId">): boolean {
+  return (
+    card.adapterMode === "sandbox" &&
+    Boolean(card.providerCardId) &&
+    !card.providerCardId.startsWith("card_mock_")
+  );
+}

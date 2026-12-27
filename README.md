@@ -10,7 +10,7 @@ controls, and writes an audit trail a finance or compliance lead can review.
 
 Cloned from Isaac Emokpaire's reusable hackathon shell
 (`hungryman11/hackathon-shell`): Next.js 15 (App Router, TypeScript), Tailwind,
-in-memory demo store, audit log, AI assistant panel, webhook inbox and public
+persistent demo store (Vercel Blob), audit log, AI assistant panel, webhook inbox and public
 agent endpoints — re-scoped around applicants, the compliance gate and virtual
 cards.
 
@@ -92,13 +92,42 @@ One-click **Reset demo data** (sidebar) restores the fictional seed dataset:
    attempt, approval, issuance, top-up, transaction and decline are all there
    with actor and evidence. Close on: "Compliance before issuance."
 
-**Sandbox variant (test key configured):** step 3 issues a real Vibed
-sandbox virtual card (`pp_test_…`, type `online`, fake balance). Top up
-at least $5 — it answers "processing" and credits when the signed
+**Sandbox variant (test key + Blob persistence configured):** step 3
+issues a real Vibed sandbox virtual card (type `online`, fake balance;
+recognised by the adapter mode recorded at issuance, not by provider
+id prefix — live sandbox ids do not match the documented `pp_test_`
+prefix). Top up at least $5 — it answers "processing", the transaction
+shows as processing, and the balance credits only when the signed
 `topup.completed` webhook lands. On **Webhook Inbox**, use *Sandbox SaaS
-purchase $39* to fire `POST /sandbox/cards/{id}/transactions`; the signed
-`card.transaction` webhook updates balance and audit. Dashboard shows
-adapter mode `sandbox` throughout. No real card, funds or token exist.
+purchase $39* to fire `POST /sandbox/cards/{id}/transactions` on the
+sandbox-issued card; the signed `card.transaction` webhook updates
+balance and audit. Dashboard shows adapter mode `sandbox` throughout
+(after a brief loading state). No real card, funds or token exist.
+
+## Demo-state persistence
+
+State (applicants, cards, transactions, audit, webhooks, controls)
+must be identical across Vercel serverless instances, so it is stored
+as one JSON document in a **private Vercel Blob store** at
+`cardgate/demo-state-v1.json` whenever `BLOB_READ_WRITE_TOKEN` is set
+(`src/lib/persistence.ts`, `@vercel/blob` private `get`/`put` with CDN
+cache bypassed on reads). First load seeds the fictional dataset and
+saves it; **Reset demo data** re-seeds and saves. Every mutation loads
+the latest state, applies, and saves the whole document.
+
+- **Without the token** (local dev) state is process-memory only and
+  resets on restart — fine locally, inconsistent across serverless
+  instances, which is why the token is required for the live demo.
+- **Concurrency:** operations serialise within an instance; across
+  instances it is last-write-wins. Demo-grade only — not a production
+  database, no transactions, no per-record locking.
+- **Secrets:** state never contains API keys, the Blob token, webhook
+  secrets, full card numbers, CVV or OTP codes. Webhook payloads are
+  sanitised in the store and scrubbed again on every save.
+- **Tests:** `npm run test:persistence` unit-tests load/save, seeding,
+  gate/audit persistence, sandbox-card recognition, webhook crediting
+  exactly once, secret scrubbing and reset against a fake backend.
+  No real Vibed/Vercel services are called.
 
 ## Cards API adapter
 
@@ -142,7 +171,7 @@ See `.env.example`. The demo runs with **none** of these set.
 | `VIBED_API_BASE_URL` | Defaults to `https://vibed.cards/api/v1` |
 | `VIBED_WEBHOOK_SECRET` | Webhook signing secret from the Vibed dashboard |
 | `AI_PROVIDER` / `AI_API_KEY` / `AI_MODEL` | Real AI provider; mock replies until set |
-| `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` / `SUPABASE_SERVICE_ROLE_KEY` | Future persistence phase |
+| `BLOB_READ_WRITE_TOKEN` | Private Vercel Blob store token; enables cross-instance demo-state persistence (set automatically when a private Blob store is connected to the Vercel project) |
 
 ## Vibed submission checklist
 
@@ -155,10 +184,26 @@ See `.env.example`. The demo runs with **none** of these set.
 
 ## Remaining sandbox steps
 
-1. Create the test key + webhook secret in the Vibed dashboard and set
-   the three `VIBED_*` env vars on the deployment (never in chat/repo).
-2. Run the judge script against sandbox: issue to an approved applicant,
-   top up, simulate a sandbox purchase, confirm signed webhooks land in
-   the Webhook Inbox and audit log.
+1. Create a **private** Blob store in Vercel (Storage → Blob) and
+   connect it to the `cardgate` project so `BLOB_READ_WRITE_TOKEN` is
+   set for Production (and Preview if wanted). The three `VIBED_*`
+   env vars are already wired (test key only, never in chat/repo).
+2. Push + deploy (Isaac's approval), then rerun the judge script
+   against sandbox: reset demo data, blocked issuance, approval,
+   sandbox issuance, top-up (processing → signed webhook credit),
+   sandbox purchase simulation, signed webhooks in the Webhook Inbox
+   and audit log, consistent totals across page reloads.
 3. Submit the live link before 7 Jan 2027 end of day UTC. Token mint
    only with Isaac's explicit approval.
+
+## Known limits
+
+- Demo state is one JSON document, last-write-wins across instances;
+  simultaneous judges can overwrite each other's changes. Reset
+  before a judged run.
+- Screening, AI replies and merchant-category inference are
+  deterministic demo mocks/heuristics, not real providers.
+- Sandbox top-up/purchase effects depend on signed Vibed webhooks
+  arriving; balances intentionally do not move before they land.
+- No auth on the demo dashboard or reset endpoint — fictional data
+  only; auth-gate before any real deployment.

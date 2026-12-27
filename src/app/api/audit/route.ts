@@ -4,7 +4,7 @@ import { appendAudit, listAudit } from "@/lib/store";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  return NextResponse.json({ audit: listAudit() });
+  return NextResponse.json({ audit: await listAudit() });
 }
 
 /** Used by the AI assistant approve/reject step and other UI actions. */
@@ -13,6 +13,6 @@ export async function POST(req: Request) {
   if (!body.action || !body.subject) {
     return NextResponse.json({ error: "action and subject are required" }, { status: 400 });
   }
-  const entry = appendAudit(String(body.action), String(body.subject), String(body.evidence || ""));
+  const entry = await appendAudit(String(body.action), String(body.subject), String(body.evidence || ""));
   return NextResponse.json({ entry }, { status: 201 });
 }

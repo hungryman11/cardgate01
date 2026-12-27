@@ -30,7 +30,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ source:
 
   if (!isDemoSimulate && webhookSecretConfigured()) {
     if (!verifyWebhookSignature(rawBody, signature)) {
-      appendAudit(
+      await appendAudit(
         "webhook.signature_rejected",
         source,
         `Rejected unsigned/invalidly-signed webhook delivery to /api/webhooks/${source}. No effects applied.`,
@@ -38,13 +38,13 @@ export async function POST(req: Request, { params }: { params: Promise<{ source:
       );
       return NextResponse.json({ error: "invalid webhook signature" }, { status: 401 });
     }
-    const event = recordWebhook(source, payload, { verified: true });
+    const event = await recordWebhook(source, payload, { verified: true });
     return NextResponse.json({ received: true, eventId: event.id, duplicate: Boolean(event.duplicate) });
   }
 
   // Demo simulate path, or secret not configured yet (pre-wiring): accept
   // but record as unverified so the audit trail is honest about it.
-  const event = recordWebhook(source, payload, { verified: false });
+  const event = await recordWebhook(source, payload, { verified: false });
   return NextResponse.json(
     { received: true, eventId: event.id, duplicate: Boolean(event.duplicate), verified: false },
     { status: 202 }

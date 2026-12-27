@@ -9,7 +9,8 @@ export default function CardsPage() {
   const [applicants, setApplicants] = useState<Applicant[]>([]);
   const [cards, setCards] = useState<VirtualCard[]>([]);
   const [transactions, setTransactions] = useState<CardTransaction[]>([]);
-  const [adapterMode, setAdapterMode] = useState("mock");
+  const [adapterMode, setAdapterMode] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [adapterWarning, setAdapterWarning] = useState<string | null>(null);
   const [selectedApplicant, setSelectedApplicant] = useState("");
   const [spendLimit, setSpendLimit] = useState(500);
@@ -26,6 +27,7 @@ export default function CardsPage() {
     setTransactions(cData.transactions || []);
     setAdapterMode(cData.adapterMode || "mock");
     setAdapterWarning(cData.adapterWarning || null);
+    setLoading(false);
     if (!selectedApplicant && aData.applicants?.length) {
       // Default to a non-approved applicant so judges see the gate first.
       const blocked = aData.applicants.find((a: Applicant) => a.kycStatus !== "approved");
@@ -68,7 +70,9 @@ export default function CardsPage() {
     }
     setMessage(
       action === "topup"
-        ? `Topped up ${money(amountUsd)} (${data.adapterMode} mode). New balance ${money(data.card.balanceUsd)} — audit entry written.`
+        ? data.pending
+          ? data.message || `Top-up of ${money(amountUsd)} processing in Vibed sandbox; balance credits on the signed topup.completed webhook.`
+          : `Topped up ${money(amountUsd)} (${data.adapterMode} mode). New balance ${money(data.card.balanceUsd)} — audit entry written.`
         : `Virtual card •••• ${data.card.last4} ${action === "freeze" ? "frozen" : "unfrozen"} — audit entry written.`
     );
     load();
@@ -81,7 +85,7 @@ export default function CardsPage() {
       <div>
         <h1 className="text-2xl font-bold">Virtual Cards</h1>
         <p className="mt-1 text-sm text-slate-400">
-          Cards API adapter mode: <span className="font-semibold text-accent">{adapterMode}</span>. Issuance is gated on KYC approval —
+          Cards API adapter mode: <span className="font-semibold text-accent">{loading || adapterMode === null ? "loading\u2026" : adapterMode}</span>. Issuance is gated on KYC approval —
           non-approved applicants are blocked before any Cards API call, and the attempt is audit-logged.
         </p>
       </div>
@@ -123,7 +127,9 @@ export default function CardsPage() {
         )}
       </Card>
 
-      {cards.length === 0 ? (
+      {loading ? (
+        <EmptyState title="Loading virtual cards\u2026" body="Fetching the latest persisted demo state." />
+      ) : cards.length === 0 ? (
         <EmptyState title="No virtual cards yet" body="Approve an applicant, then issue their first virtual card above." />
       ) : (
         <div className="overflow-x-auto rounded-xl border border-line bg-panel">
@@ -140,7 +146,7 @@ export default function CardsPage() {
                 <tr key={c.id} className="border-b border-line/60 last:border-0 hover:bg-panel2/60">
                   <td className="px-4 py-3">
                     <p className="font-medium">•••• {c.last4}</p>
-                    <p className="text-xs text-slate-400">{c.holderName} · {c.id}</p>
+                    <p className="text-xs text-slate-400">{c.holderName} · {c.id}{c.adapterMode === "sandbox" ? " · Vibed sandbox" : " · seeded mock"}</p>
                   </td>
                   <td className="px-4 py-3">{money(c.balanceUsd)}</td>
                   <td className="px-4 py-3">{money(c.spendLimitUsd)}</td>
@@ -184,7 +190,7 @@ export default function CardsPage() {
                     {t.merchant} <span className="text-slate-500">· virtual card •••• {card?.last4 || "?"} · {t.category} · {t.note}</span>
                   </span>
                   <span className={t.status === "declined" ? "text-red-300" : "text-slate-200"}>
-                    {t.type === "topup" ? "+" : "-"}{money(t.amountUsd)}{t.status === "declined" ? " (declined)" : ""}
+                    {t.type === "topup" ? "+" : "-"}{money(t.amountUsd)}{t.status === "declined" ? " (declined)" : t.status === "processing" ? " (processing \u2014 awaiting webhook)" : ""}
                   </span>
                 </li>
               );

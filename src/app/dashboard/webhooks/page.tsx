@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Button, Card, EmptyState } from "@/components/ui";
-import type { VirtualCard, WebhookEvent } from "@/lib/types";
+import { isSandboxIssuedCard, type VirtualCard, type WebhookEvent } from "@/lib/types";
 
 const SIMULATIONS: { label: string; payload: Record<string, unknown> }[] = [
   { label: "Simulate card issued", payload: { type: "card.issued", cardId: "card-001", note: "Mock Cards API confirmation." } },
@@ -15,7 +15,8 @@ const SIMULATIONS: { label: string; payload: Record<string, unknown> }[] = [
 export default function WebhooksPage() {
   const [events, setEvents] = useState<WebhookEvent[]>([]);
   const [cards, setCards] = useState<VirtualCard[]>([]);
-  const [adapterMode, setAdapterMode] = useState("mock");
+  const [adapterMode, setAdapterMode] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
@@ -26,6 +27,7 @@ export default function WebhooksPage() {
     setEvents(wData.webhooks || []);
     setCards(cData.cards || []);
     setAdapterMode(cData.adapterMode || "mock");
+    setLoading(false);
   }, []);
 
   useEffect(() => { load(); }, [load]);
@@ -41,7 +43,9 @@ export default function WebhooksPage() {
     load();
   }
 
-  const sandboxCard = cards.find((c) => c.providerCardId.startsWith("pp_test_"));
+  // Recognised by adapterMode recorded at issuance, not id prefix:
+  // live sandbox ids do not match the documented pp_test_ prefix.
+  const sandboxCard = cards.find((c) => isSandboxIssuedCard(c));
 
   async function simulateSandboxPurchase(outcome: "approved" | "declined") {
     if (!sandboxCard) return;
@@ -70,7 +74,7 @@ export default function WebhooksPage() {
         <p className="mt-1 max-w-2xl text-sm text-slate-400">
           Real Vibed deliveries land at <code>POST /api/webhooks/vibed</code> and are HMAC-verified
           (X-Vibed-Signature) when the webhook secret is configured; invalid signatures are rejected.
-          Adapter mode: <span className="font-semibold text-accent">{adapterMode}</span>. Top-ups, transactions
+          Adapter mode: <span className="font-semibold text-accent">{loading || adapterMode === null ? "loading\u2026" : adapterMode}</span>. Top-ups, transactions
           and declines update virtual card balances and the audit log.
         </p>
       </div>
@@ -92,22 +96,26 @@ export default function WebhooksPage() {
       <Card>
         <h2 className="mb-1 font-semibold">Simulate a sandbox purchase (real Vibed sandbox)</h2>
         <p className="mb-3 text-sm text-slate-400">
-          {adapterMode === "sandbox"
+          {loading
+            ? "Loading cards\u2026"
+            : adapterMode === "sandbox"
             ? sandboxCard
-              ? `Calls POST /sandbox/cards/{id}/transactions on test card •••• ${sandboxCard.last4}; the signed card.transaction webhook then updates balance and audit.`
-              : "Issue a virtual card to an approved applicant first — that creates the pp_test_ sandbox card this simulation needs."
+              ? `Calls POST /sandbox/cards/{id}/transactions on sandbox-issued virtual card •••• ${sandboxCard.last4}; the signed card.transaction webhook then updates balance and audit.`
+              : "Issue a virtual card to an approved applicant first — that creates the sandbox-issued card this simulation needs."
             : "Available once a vbd_test_ sandbox key is configured. In mock mode use the demo simulations above."}
         </p>
         <div className="flex flex-wrap gap-2">
-          <Button variant="ghost" onClick={() => simulateSandboxPurchase("approved")} disabled={!sandboxCard}>Sandbox SaaS purchase $39</Button>
-          <Button variant="ghost" onClick={() => simulateSandboxPurchase("declined")} disabled={!sandboxCard}>Sandbox declined purchase $80</Button>
+          <Button variant="ghost" onClick={() => simulateSandboxPurchase("approved")} disabled={loading || !sandboxCard || adapterMode !== "sandbox"}>Sandbox SaaS purchase $39</Button>
+          <Button variant="ghost" onClick={() => simulateSandboxPurchase("declined")} disabled={loading || !sandboxCard || adapterMode !== "sandbox"}>Sandbox declined purchase $80</Button>
         </div>
       </Card>
 
       {error && <p className="rounded-md border border-red-500/50 bg-red-500/10 px-4 py-2 text-sm text-red-300">{error}</p>}
       {message && <p className="rounded-md border border-emerald-500/50 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-300">{message}</p>}
 
-      {events.length === 0 ? (
+      {loading ? (
+        <EmptyState title="Loading webhook events\u2026" body="Fetching the latest persisted demo state." />
+      ) : events.length === 0 ? (
         <EmptyState title="No webhook events yet" body="Use a simulate button above; real Vibed deliveries POST to /api/webhooks/vibed." />
       ) : (
         <div className="space-y-3">
