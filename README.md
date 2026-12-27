@@ -101,7 +101,11 @@ shows as processing, and the balance credits to exactly **$50** only
 when the signed `topup.completed` webhook lands. Vibed also sends a
 signed `card.transaction` credit ("Top up") for the same load; it is
 recognised as the same top-up, audit-logged as deduped, and must not
-change the balance. On **Webhook Inbox**, use *Sandbox SaaS purchase
+change the balance. Live payloads carry `amount_usd` positive for
+both credits and purchases, so direction is taken from the boolean
+`is_credit` field, not the amount sign (the documented signed-amount
+convention does not match live sandbox deliveries, checked
+2026-12-27). On **Webhook Inbox**, use *Sandbox SaaS purchase
 $39* to fire `POST /sandbox/cards/{id}/transactions` on the
 sandbox-issued card; the signed `card.transaction` webhook debits it:
 **$50 → $11**. A declined $80 simulation then records a decline with

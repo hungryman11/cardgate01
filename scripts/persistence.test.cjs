@@ -53,12 +53,13 @@ const types = require("./types.js");
   assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 50, "webhook credits once");
 
   // Live sequence 2026-12-27: Vibed also sends a card.transaction credit
-  // ("Top up", positive amount_usd, status success) for the same load.
-  // It must NOT debit or double-credit: balance stays exactly $50, the
-  // pending row has resolved to a single succeeded +$50 row, and no
-  // -$50 purchase/declined row exists.
+  // for the same load — exact live shape: amount_usd 50 (positive),
+  // is_credit true, merchant "Top up". It must NOT debit or
+  // double-credit: balance stays exactly $50, the pending row has
+  // resolved to a single succeeded +$50 row, and no -$50
+  // purchase/declined row exists.
   await store.recordWebhook("vibed", { id: "evt_test_2", type: "card.transaction", livemode: false,
-    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: 50, description: "Top up", status: "success" } },
+    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: 50, is_credit: true, merchant: "Top up", status: "success" } },
     { verified: true });
   snap = await store.listCardsAndTransactions();
   assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 50, "card.transaction top-up credit does not debit/double-credit");
@@ -69,17 +70,22 @@ const types = require("./types.js");
   const auditAfterCredit = await store.listAudit();
   assert.ok(auditAfterCredit.some((e) => e.action === "card.topup_credit_deduped"), "related credit event audit-logged as deduped, no balance change");
 
-  // Sandbox SaaS purchase $39 (documented shape: negative amount_usd,
-  // status success) debits once: $50 -> $11.
+  // Sandbox SaaS purchase $39 — exact live shape: amount_usd 39
+  // (POSITIVE, contradicting the documented sign convention),
+  // is_credit false, merchant PROJECTTOOL SAAS, status success.
+  // is_credit is authoritative: debit once, $50 -> $11 (live bug
+  // credited it to $89 before this fix).
   await store.recordWebhook("vibed", { id: "evt_test_3", type: "card.transaction", livemode: false,
-    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: -39, description: "ProjectTool SaaS", status: "success" } },
+    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: 39, is_credit: false, merchant: "PROJECTTOOL SAAS", status: "success" } },
     { verified: true });
   snap = await store.listCardsAndTransactions();
-  assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 11, "SaaS $39 purchase: $50 -> $11");
+  assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 11, "SaaS $39 purchase (is_credit false): $50 -> $11");
 
-  // Declined $80 simulation records without debit: balance stays $11.
+  // Declined $80 simulation — exact live shape: amount_usd 80
+  // positive, is_credit false, status declined. Records decline,
+  // no debit: balance stays $11.
   await store.recordWebhook("vibed", { id: "evt_test_4", type: "card.transaction", livemode: false,
-    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: -80, description: "Crypto Exchange", status: "declined", decline_reason: "sandbox_declined" } },
+    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: 80, is_credit: false, merchant: "Crypto Exchange", status: "declined", decline_reason: "sandbox_declined" } },
     { verified: true });
   snap = await store.listCardsAndTransactions();
   assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 11, "declined $80: balance unchanged $11");
@@ -98,6 +104,28 @@ const types = require("./types.js");
     { verified: true });
   snap = await store.listCardsAndTransactions();
   assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 31, "late topup.completed deduped: balance stays $31");
+
+  // Legacy fallback (no is_credit): signed negative amount is a
+  // purchase. $31 -> $26.
+  await store.recordWebhook("vibed", { id: "evt_test_7", type: "card.transaction", livemode: false,
+    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: -5, description: "ProjectTool SaaS", status: "success" } },
+    { verified: true });
+  snap = await store.listCardsAndTransactions();
+  assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 26, "legacy signed purchase -$5: $31 -> $26");
+
+  // Declined credit (is_credit true) never credits: stays $26.
+  await store.recordWebhook("vibed", { id: "evt_test_8", type: "card.transaction", livemode: false,
+    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: 15, is_credit: true, merchant: "Top up", status: "declined", decline_reason: "sandbox_declined" } },
+    { verified: true });
+  snap = await store.listCardsAndTransactions();
+  assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 26, "declined credit $15: balance unchanged $26");
+
+  // Legacy declined credit description (no is_credit) also no credit.
+  await store.recordWebhook("vibed", { id: "evt_test_9", type: "card.transaction", livemode: false,
+    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: 10, description: "Top up", status: "declined" } },
+    { verified: true });
+  snap = await store.listCardsAndTransactions();
+  assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 26, "legacy declined top-up $10: balance unchanged $26");
 
   // Secrets never in saved state
   const saved = backend.dump();

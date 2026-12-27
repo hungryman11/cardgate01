@@ -627,10 +627,13 @@ function recordWebhookSync(
   const card =
     db().cards.find((c) => c.id === cardRef || c.providerCardId === cardRef) ||
     (clientRef ? [...db().cards].reverse().find((c) => c.applicantId === clientRef) : undefined);
-  // Signed amount: documented card transactions carry amount_usd with
-  // purchases negative (e.g. -12.5, status "success"); top-up/refund
-  // credits are positive. amount_minor (cents, same sign convention)
-  // was observed on live deliveries when amount_usd was absent.
+  // Amount magnitude only: live sandbox deliveries (2026-12-27) carry
+  // amount_usd always positive for BOTH credits and purchases, with
+  // data.is_credit distinguishing them — the documented signed-amount
+  // convention (purchases negative) does not match live payloads.
+  // amount_minor (cents) was observed when amount_usd was absent.
+  // Balance maths always uses the absolute value; direction comes
+  // from is_credit (see card.transaction below).
   const rawAmount =
     typeof data.amount_usd === "number" ? data.amount_usd :
     typeof data.amount_minor === "number" ? data.amount_minor / 100 :
@@ -692,19 +695,30 @@ function recordWebhookSync(
       const status = typeof data.status === "string" ? data.status.toLowerCase() : "";
       const declined = status === "declined" || status === "failed" || Boolean(data.decline_reason) || data.outcome === "declined";
       // card.transaction covers purchases, declines, refunds AND top-ups.
-      // Documented sign convention: purchases are negative amount_usd
-      // with status "success" — status alone must never turn a credit
-      // into a purchase (live bug 2026-12-27: the +$50 "Top up" credit
-      // was debited back to $0). A credit is a positive amount or a
-      // top-up/load/refund description; it routes through
+      // Classification priority (live payload evidence 2026-12-27):
+      // data.is_credit is authoritative when boolean — live sandbox
+      // sends amount_usd positive for both directions (top-up credit:
+      // amount 50, is_credit true; SaaS purchase: amount 39,
+      // is_credit false, status "success"; declined: amount 80,
+      // is_credit false). Trusting the documented sign convention
+      // credited the $39 purchase (+$39 -> $89 instead of $11).
+      // Only when is_credit is absent (mock/legacy payloads) fall back
+      // to sign/description heuristics: positive amount or a
+      // top-up/load/refund description means credit; a negative
+      // legacy amount means purchase. Credits route through
       // completeTopUpSync, which credits exactly once across the
       // topup.completed + card.transaction pair, in either order.
       const creditDescription = /\btop[\s-]?up\b|\brefund\b|\bdeposit\b|card load/i.test(merchant);
-      const isCredit = !declined && amount > 0 && (rawAmount > 0 || creditDescription);
-      if (isCredit && card) {
-        completeTopUpSync(card.id, amount, `webhook ${event.id} (card.transaction credit: ${merchant})`);
-      } else if (declined && creditDescription) {
+      const isCreditEvent =
+        typeof data.is_credit === "boolean"
+          ? data.is_credit
+          : rawAmount > 0 || creditDescription;
+      if (isCreditEvent && declined) {
         appendAuditSync("card.transaction_declined", card?.id ?? event.id, `Provider credit event "${merchant}" $${amount} declined/failed; no balance change. Balance $${card?.balanceUsd ?? 0}.`, "System (webhook)");
+      } else if (isCreditEvent) {
+        if (card && amount > 0) {
+          completeTopUpSync(card.id, amount, `webhook ${event.id} (card.transaction credit: ${merchant})`);
+        }
       } else {
         applyPurchase(merchant, inferCategory(merchant, data.category), declined);
       }
