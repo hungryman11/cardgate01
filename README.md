@@ -96,13 +96,18 @@ One-click **Reset demo data** (sidebar) restores the fictional seed dataset:
 issues a real Vibed sandbox virtual card (type `online`, fake balance;
 recognised by the adapter mode recorded at issuance, not by provider
 id prefix — live sandbox ids do not match the documented `pp_test_`
-prefix). Top up at least $5 — it answers "processing", the transaction
-shows as processing, and the balance credits only when the signed
-`topup.completed` webhook lands. On **Webhook Inbox**, use *Sandbox SaaS
-purchase $39* to fire `POST /sandbox/cards/{id}/transactions` on the
-sandbox-issued card; the signed `card.transaction` webhook updates
-balance and audit. Dashboard shows adapter mode `sandbox` throughout
-(after a brief loading state). No real card, funds or token exist.
+prefix). Top up **$50** — it answers "processing", the transaction
+shows as processing, and the balance credits to exactly **$50** only
+when the signed `topup.completed` webhook lands. Vibed also sends a
+signed `card.transaction` credit ("Top up") for the same load; it is
+recognised as the same top-up, audit-logged as deduped, and must not
+change the balance. On **Webhook Inbox**, use *Sandbox SaaS purchase
+$39* to fire `POST /sandbox/cards/{id}/transactions` on the
+sandbox-issued card; the signed `card.transaction` webhook debits it:
+**$50 → $11**. A declined $80 simulation then records a decline with
+the balance unchanged at **$11**. Dashboard shows adapter mode
+`sandbox` throughout (after a brief loading state). No real card,
+funds or token exist.
 
 ## Demo-state persistence
 

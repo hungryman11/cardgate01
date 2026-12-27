@@ -52,6 +52,53 @@ const types = require("./types.js");
   snap = await store.listCardsAndTransactions();
   assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 50, "webhook credits once");
 
+  // Live sequence 2026-12-27: Vibed also sends a card.transaction credit
+  // ("Top up", positive amount_usd, status success) for the same load.
+  // It must NOT debit or double-credit: balance stays exactly $50, the
+  // pending row has resolved to a single succeeded +$50 row, and no
+  // -$50 purchase/declined row exists.
+  await store.recordWebhook("vibed", { id: "evt_test_2", type: "card.transaction", livemode: false,
+    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: 50, description: "Top up", status: "success" } },
+    { verified: true });
+  snap = await store.listCardsAndTransactions();
+  assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 50, "card.transaction top-up credit does not debit/double-credit");
+  const cardTxns = snap.transactions.filter((t) => t.cardId === issued.card.id);
+  assert.strictEqual(cardTxns.filter((t) => t.type === "topup" && t.status === "succeeded" && t.amountUsd === 50).length, 1, "exactly one succeeded +$50 top-up row");
+  assert.strictEqual(cardTxns.filter((t) => t.status === "processing").length, 0, "no lingering processing top-up");
+  assert.strictEqual(cardTxns.filter((t) => t.amountUsd === 50 && t.type !== "topup").length, 0, "no -$50 purchase/declined row for the top-up credit");
+  const auditAfterCredit = await store.listAudit();
+  assert.ok(auditAfterCredit.some((e) => e.action === "card.topup_credit_deduped"), "related credit event audit-logged as deduped, no balance change");
+
+  // Sandbox SaaS purchase $39 (documented shape: negative amount_usd,
+  // status success) debits once: $50 -> $11.
+  await store.recordWebhook("vibed", { id: "evt_test_3", type: "card.transaction", livemode: false,
+    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: -39, description: "ProjectTool SaaS", status: "success" } },
+    { verified: true });
+  snap = await store.listCardsAndTransactions();
+  assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 11, "SaaS $39 purchase: $50 -> $11");
+
+  // Declined $80 simulation records without debit: balance stays $11.
+  await store.recordWebhook("vibed", { id: "evt_test_4", type: "card.transaction", livemode: false,
+    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: -80, description: "Crypto Exchange", status: "declined", decline_reason: "sandbox_declined" } },
+    { verified: true });
+  snap = await store.listCardsAndTransactions();
+  assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 11, "declined $80: balance unchanged $11");
+  assert.ok(snap.transactions.some((t) => t.cardId === issued.card.id && t.type === "declined" && t.amountUsd === 80), "decline recorded");
+
+  // Reverse order also credits exactly once: card.transaction credit
+  // arrives BEFORE topup.completed for a second $20 top-up.
+  await store.recordPendingTopUp(issued.card.id, 20, "Vibed sandbox");
+  await store.recordWebhook("vibed", { id: "evt_test_5", type: "card.transaction", livemode: false,
+    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_minor: 2000, description: "Top up", status: "success" } },
+    { verified: true });
+  snap = await store.listCardsAndTransactions();
+  assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 31, "credit-first order: $11 -> $31");
+  await store.recordWebhook("vibed", { id: "evt_test_6", type: "topup.completed", livemode: false,
+    data: { card_id: "card_test_online_abc123", client_ref: "app-001", amount_usd: 20 } },
+    { verified: true });
+  snap = await store.listCardsAndTransactions();
+  assert.strictEqual(snap.cards.find((c) => c.id === issued.card.id).balanceUsd, 31, "late topup.completed deduped: balance stays $31");
+
   // Secrets never in saved state
   const saved = backend.dump();
   assert.ok(!/vbd_(test|live)_/.test(saved), "no API key in state");

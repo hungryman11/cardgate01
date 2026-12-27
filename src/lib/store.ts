@@ -447,18 +447,64 @@ function recordPendingTopUpSync(cardId: string, amountUsd: number, source: strin
   return { card };
 }
 
-/** Complete a pending top-up (or credit directly if none was recorded). */
-function completeTopUpSync(cardId: string, amountUsd: number, source: string): { card: VirtualCard } | { error: string } {
+/**
+ * Complete a top-up exactly once, whichever provider event arrives first.
+ *
+ * Vibed sends BOTH topup.completed and a card.transaction credit event
+ * ("Top up") for the same load. The first of the pair credits the card
+ * (resolving the pending row we recorded at top-up time); the second is
+ * recognised as the same load — no pending row, but a succeeded top-up
+ * of the same amount within the webhook-retry window (deliveries retry
+ * for up to ~12h per provider docs) — and is audit-logged with no
+ * balance change. A genuinely new top-up always records a fresh pending
+ * row first, so repeat top-ups of the same amount still credit.
+ */
+function completeTopUpSync(
+  cardId: string,
+  amountUsd: number,
+  source: string
+): { card: VirtualCard; credited: boolean } | { error: string } {
+  const card = db().cards.find((c) => c.id === cardId);
+  if (!card) return { error: "virtual card not found" };
+  if (!(amountUsd > 0)) return { error: "amountUsd must be positive" };
+
   const pending = db().transactions.find(
     (txn) => txn.cardId === cardId && txn.type === "topup" && txn.status === "processing" && txn.amountUsd === amountUsd
   );
+  if (pending) {
+    if (card.status !== "active") return { error: `Cannot top up a ${card.status} virtual card.` };
+    card.balanceUsd = Math.round((card.balanceUsd + amountUsd) * 100) / 100;
+    card.updatedAt = new Date().toISOString();
+    // The pending row itself resolves to succeeded: one +$ row, no pair.
+    pending.status = "succeeded";
+    pending.at = card.updatedAt;
+    pending.note = `Top-up via ${source}. New balance $${card.balanceUsd}.`;
+    appendAuditSync("card.topup", card.id, `Virtual card •••• ${card.last4} topped up $${amountUsd} via ${source}. Balance $${card.balanceUsd}.`);
+    return { card, credited: true };
+  }
+
+  const retryWindowMs = 24 * 60 * 60 * 1000;
+  const alreadyCredited = db().transactions.find(
+    (txn) =>
+      txn.cardId === cardId &&
+      txn.type === "topup" &&
+      txn.status === "succeeded" &&
+      txn.amountUsd === amountUsd &&
+      Date.now() - new Date(txn.at).getTime() < retryWindowMs
+  );
+  if (alreadyCredited) {
+    appendAuditSync(
+      "card.topup_credit_deduped",
+      card.id,
+      `Related provider credit event for $${amountUsd} top-up on virtual card •••• ${card.last4} via ${source} recorded without balance change; already credited exactly once. Balance $${card.balanceUsd}.`,
+      "System (webhook)"
+    );
+    return { card, credited: false };
+  }
+
   const result = applyTopUpSync(cardId, amountUsd, source);
   if ("error" in result) return result;
-  if (pending) {
-    // applyTopUpSync wrote its own succeeded row; drop the pending placeholder.
-    db().transactions = db().transactions.filter((txn) => txn.id !== pending.id);
-  }
-  return result;
+  return { card: result.card, credited: true };
 }
 
 function setCardFrozenSync(cardId: string, freeze: boolean, source: string): { card: VirtualCard } | { error: string } {
@@ -581,8 +627,13 @@ function recordWebhookSync(
   const card =
     db().cards.find((c) => c.id === cardRef || c.providerCardId === cardRef) ||
     (clientRef ? [...db().cards].reverse().find((c) => c.applicantId === clientRef) : undefined);
+  // Signed amount: documented card transactions carry amount_usd with
+  // purchases negative (e.g. -12.5, status "success"); top-up/refund
+  // credits are positive. amount_minor (cents, same sign convention)
+  // was observed on live deliveries when amount_usd was absent.
   const rawAmount =
     typeof data.amount_usd === "number" ? data.amount_usd :
+    typeof data.amount_minor === "number" ? data.amount_minor / 100 :
     typeof payload.amountUsd === "number" ? payload.amountUsd : 0;
   const amount = Math.abs(rawAmount);
 
@@ -640,13 +691,22 @@ function recordWebhookSync(
         "Sandbox merchant";
       const status = typeof data.status === "string" ? data.status.toLowerCase() : "";
       const declined = status === "declined" || status === "failed" || Boolean(data.decline_reason) || data.outcome === "declined";
-      // Positive amounts on this event are top-ups/refunds; topup.completed
-      // already credits those, so only purchases (negative or status-led)
-      // are applied here to avoid double-crediting.
-      if (rawAmount < 0 || declined || status === "success" || status === "approved") {
-        applyPurchase(merchant, inferCategory(merchant, data.category), declined);
+      // card.transaction covers purchases, declines, refunds AND top-ups.
+      // Documented sign convention: purchases are negative amount_usd
+      // with status "success" — status alone must never turn a credit
+      // into a purchase (live bug 2026-12-27: the +$50 "Top up" credit
+      // was debited back to $0). A credit is a positive amount or a
+      // top-up/load/refund description; it routes through
+      // completeTopUpSync, which credits exactly once across the
+      // topup.completed + card.transaction pair, in either order.
+      const creditDescription = /\btop[\s-]?up\b|\brefund\b|\bdeposit\b|card load/i.test(merchant);
+      const isCredit = !declined && amount > 0 && (rawAmount > 0 || creditDescription);
+      if (isCredit && card) {
+        completeTopUpSync(card.id, amount, `webhook ${event.id} (card.transaction credit: ${merchant})`);
+      } else if (declined && creditDescription) {
+        appendAuditSync("card.transaction_declined", card?.id ?? event.id, `Provider credit event "${merchant}" $${amount} declined/failed; no balance change. Balance $${card?.balanceUsd ?? 0}.`, "System (webhook)");
       } else {
-        appendAuditSync("card.transaction", card?.id ?? event.id, `Provider transaction event $${amount} recorded without balance change (top-up/refund credited via its own event).`, "System (webhook)");
+        applyPurchase(merchant, inferCategory(merchant, data.category), declined);
       }
       break;
     }
